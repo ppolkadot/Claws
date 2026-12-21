@@ -37,7 +37,7 @@ function Assert-Version([string]$Expected) {
     if ($found -ne $Expected) { throw "Expected Claws $Expected; installed $found." }
 }
 
-function Launch-And-Close {
+function Launch-And-Close([switch]$OnFreshProfile) {
     # The window must be visible for MainWindowHandle to detect successful native startup.
     $p = Start-Process -FilePath $app -WindowStyle Normal -PassThru
     try {
@@ -50,7 +50,21 @@ function Launch-And-Close {
         if ($p.MainWindowHandle -eq [IntPtr]::Zero -or $p.MainWindowTitle -ne 'Claws') {
             throw "Claws main window did not appear. Title: $($p.MainWindowTitle)"
         }
-        if (-not $p.CloseMainWindow() -or -not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) {
+        if (-not $p.CloseMainWindow()) { throw 'Could not close the Claws window.' }
+        if ($OnFreshProfile) {
+            # With defaults, closing can leave the app in the tray. Accept exit or a
+            # hidden window, then stop this exact smoke process before uninstalling.
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+                Start-Sleep -Milliseconds 200
+                $p.Refresh()
+            } until ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero -or
+                [DateTime]::UtcNow -ge $deadline)
+            if (($p.HasExited -and $p.ExitCode -ne 0) -or
+                (-not $p.HasExited -and $p.MainWindowHandle -ne [IntPtr]::Zero)) {
+                throw 'Closing the fresh Claws window neither exited nor hid it normally.'
+            }
+        } elseif (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) {
             throw 'Claws did not exit cleanly after closing its window.'
         }
     } finally {
@@ -71,9 +85,9 @@ function Remove-InstalledApp {
 $d = "/S /D=$installDir"
 Run-Installer $Installer $d
 Assert-Version $Version
-Launch-And-Close
+Launch-And-Close -OnFreshProfile
 Remove-InstalledApp
-Write-Host "Clean install, startup, clean exit and uninstall: $Version"
+Write-Host "Clean install, startup and uninstall: $Version"
 
 $ProgressPreference = 'SilentlyContinue'
 Invoke-WebRequest -Uri 'https://github.com/ppolkadot/Claws/releases/download/v1.0.9f/Claws_1.0.9f_x64-setup.exe' -OutFile $old
