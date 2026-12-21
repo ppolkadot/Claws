@@ -108,7 +108,7 @@ The desktop shows through the window, blurred by the Windows composition API; th
 2. Verify the checksum and run the installer. The installer is unsigned.
 3. On first launch the Download page lists the tools that are missing: yt-dlp, ffmpeg and a JavaScript runtime (Deno). **Set up everything** downloads each into its own folder from its project's GitHub releases and verifies it against the published SHA-256 before use. Nothing is fetched until you press the button, a tool already on your `PATH` counts as ready, and ffmpeg and Deno can be skipped with **Not now**.
 
-Claws uses the same app data location for this build. The [GitHub Releases page](https://github.com/ppolkadot/Claws/releases) carries the separately published releases.
+Before upgrading, quit Claws completely from its notification-area icon or press **Ctrl+Q** in Claws.
 
 ### Requirements
 
@@ -252,7 +252,9 @@ Claws is a [Tauri 2](https://tauri.app) app. The Rust backend drives two externa
 
 ## Performance
 
-Fragmented streams (HLS and DASH) download 8 fragments at a time, which helps on high-latency links. Counts of 1, 4, 8 and 16 were compared and 8 stayed ([fragment count](performance/fragment-count.md)). The queue repaints only the row whose progress changed and adds a whole playlist in one step; with 500 queued jobs and 8 downloading, layout and style work over the same stretch of progress fell from about 730 ms to 63 ms ([queue UI](performance/queue-ui.md)). *Embed metadata* costs one extra rewrite of each file after merging, so turn it off, or use *Fast Save*, for the quickest finish on long videos.
+Claws can reuse link details for up to 20 minutes. It does not check for tool updates at launch.
+
+Fragmented streams (HLS and DASH) download 8 fragments at a time, which helps on high-latency links. Counts of 1, 4, 8 and 16 were compared and 8 stayed ([fragment count](performance/fragment-count.md)). The queue repaints the row whose progress changed and adds a playlist in one step. See the dated [queue UI measurements](performance/queue-ui.md) for test details. *Embed metadata* costs one extra rewrite of each file after merging, so turn it off, or use *Fast Save*, for the quickest finish on long videos.
 
 Two ideas were measured and dropped because they did not reach the 1.5× gate on the links tested: yt-dlp's `formats=dashy` and an aria2c transport. A throttled source has not been tested. See the [real-source benchmark](performance/real-source-benchmark.md) and [speed diagnosis](performance/speed-diagnosis.md).
 
