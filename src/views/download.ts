@@ -1084,7 +1084,9 @@ export const mountDownload: MountView = (container, ctx) => {
     if (returning.list) listRun.restore(returning.list);
     phase = "result";
   }
-  if (!matchingReturn && !returning && store.workshop && store.workshopShown) {
+  const openWorkshopFromQueue = store.workshopRequested;
+  store.workshopRequested = false;
+  if (store.workshop && (openWorkshopFromQueue || (!matchingReturn && !returning && store.workshopShown))) {
     lastUrl = store.workshop.url;
     input.value = lastUrl;
     fitInput();

@@ -2,12 +2,12 @@
 // Measures what the Queue view costs the main thread, in the real frontend running in a
 // headless Edge/Chrome against the dev mock (npm run dev). No backend, no live sites.
 //
-//   node scripts/dev/queue-bench.mjs [--protocol legacy|v1] [--progress unknown|known] [--browser <exe>] [--out file.json]
+//   node scripts/dev/queue-bench.mjs [--protocol legacy|v1] [--progress unknown|known] [--browser <exe>] [--actives 1,3,8] [--port 1431] [--debug-port 9333] [--out file.json]
 //
 // --progress known sends progressKnown: true, so the rows draw the determinate fill (and its
 // transition) instead of the indeterminate sheen; the default keeps the recorded baseline's setup.
 //
-// For each queue size (1, 100, 500 added jobs) and active-transfer count (1, 3, 8):
+// For each queue size (500, 5,000, 10,000 added jobs) and active-transfer count (1, 3, 8):
 //   1. adds the jobs (legacy: one job-update event per job; v1: one jobs-added batch),
 //   2. sends 40 rounds of progress, one event per active job per round, a frame apart.
 // Recorded per phase, from CDP Performance.getMetrics and a longtask observer:
@@ -26,10 +26,14 @@ const protocol = args.protocol ?? "v1";
 const progressKind = args.progress ?? "unknown";
 const browser = args.browser ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const repo = resolve(import.meta.dirname, "..", "..");
-const port = 1431;
-const debugPort = 9333;
-const sizes = [1, 100, 500];
-const actives = [1, 3, 8];
+const port = Number(args.port ?? 1431);
+const debugPort = Number(args["debug-port"] ?? 9333);
+if ([port, debugPort].some((p) => !Number.isSafeInteger(p) || p < 1024 || p > 65535) || port === debugPort) {
+  throw new Error("Choose distinct, unprivileged --port and --debug-port values");
+}
+const sizes = [500, 5000, 10000];
+const actives = (args.actives ?? "1,3,8").split(",").map(Number);
+if (actives.some((n) => !Number.isSafeInteger(n) || n < 1 || n > 8)) throw new Error("Expected --actives in 1..8");
 const rounds = 40;
 
 function waitForOutput(child, pattern) {
@@ -77,7 +81,7 @@ async function evaluate(expression) {
 async function metrics() {
   const { metrics: list } = await cdp("Performance.getMetrics");
   const pick = (name) => list.find((m) => m.name === name)?.value ?? 0;
-  return { script: pick("ScriptDuration") * 1000, layout: pick("LayoutDuration") * 1000, style: pick("RecalcStyleDuration") * 1000 };
+  return { script: pick("ScriptDuration") * 1000, layout: pick("LayoutDuration") * 1000, style: pick("RecalcStyleDuration") * 1000, heapBytes: pick("JSHeapUsedSize") };
 }
 const diff = (a, b) => ({ scriptMs: +(b.script - a.script).toFixed(1), layoutMs: +(b.layout - a.layout).toFixed(1), styleMs: +(b.style - a.style).toFixed(1) });
 
@@ -100,19 +104,26 @@ const pageHelpers = (protocol) => `
       if ('${protocol}' === 'legacy') { for (const j of jobs) await this.emit('job-update', j); }
       else await this.emit('jobs-added', { schemaVersion: 1, jobs: jobs.map((j) => ({ schemaVersion: 1, jobId: j.id, revision: j.revision, job: j })) });
       // Until every row exists (rows may be built over several frames), then one more.
-      for (let i = 0; i < 300 && rows() < expected; i++) await this.frame();
+      const deadline = performance.now() + 90_000;
+      while (rows() < expected && performance.now() < deadline) await this.frame();
+      if (rows() !== expected) throw new Error("Expected " + expected + " rows; got " + rows());
       await this.frame(); await this.frame();
     },
     async progress(active, rounds) {
+      const latencies = [];
       for (let r = 1; r <= rounds; r++) {
+        const started = performance.now();
         for (let i = 0; i < active; i++) {
           const j = this.job('b' + i, i, 'downloading', r / (rounds + 1));
           if ('${protocol}' === 'legacy') await this.emit('job-update', j);
           else await this.emit('job-update', { schemaVersion: 1, jobId: j.id, revision: j.revision, job: j });
         }
         await this.frame();
+        latencies.push(performance.now() - started);
       }
       await this.frame();
+      latencies.sort((a, b) => a - b);
+      return +latencies[Math.ceil(latencies.length * 0.95) - 1].toFixed(2);
     },
   };
   window.__lt = [];
@@ -154,7 +165,7 @@ try {
       const s1 = await stats();
       const takeLongTasks = () => evaluate("(() => { const d = window.__lt.splice(0); return { count: d.length, longestMs: d.length ? Math.round(Math.max(...d)) : 0 }; })()");
       const lt1 = await takeLongTasks();
-      await evaluate(`window.__bench.progress(${active}, ${rounds})`);
+      const p95BatchToFrameMs = await evaluate(`window.__bench.progress(${active}, ${rounds})`);
       const m2 = await metrics();
       const s2 = await stats();
       const lt2 = await takeLongTasks();
@@ -167,8 +178,9 @@ try {
         addedJobs: size,
         activeTransfers: active,
         renderedRows: rows,
+        heapBytes: { initial: m0.heapBytes, afterAdd: m1.heapBytes, afterProgress: m2.heapBytes },
         add: { ...diff(m0, m1), longTasks: lt1.count, longestTaskMs: lt1.longestMs, counters: delta(s0, s1) },
-        progress: { events: progressEvents, ...diff(m1, m2), longTasks: lt2.count, longestTaskMs: lt2.longestMs, counters: delta(s1, s2), scriptMsPerEvent: +((m2.script - m1.script) / progressEvents).toFixed(3) },
+        progress: { events: progressEvents, p95BatchToFrameMs, ...diff(m1, m2), longTasks: lt2.count, longestTaskMs: lt2.longestMs, counters: delta(s1, s2), scriptMsPerEvent: +((m2.script - m1.script) / progressEvents).toFixed(3) },
       };
       results.push(result);
       console.log(`${protocol}/${progressKind} jobs=${size} active=${active}: add ${result.add.scriptMs} ms script, ${result.add.longTasks} long (longest ${result.add.longestTaskMs} ms); progress ${result.progress.scriptMsPerEvent} ms/event, ${result.progress.longTasks} long; rows ${rows}`);
@@ -178,5 +190,5 @@ try {
   socket?.close();
   chrome.kill();
   vite.kill();
+  if (args.out) writeFileSync(args.out, JSON.stringify(results, null, 2));
 }
-if (args.out) writeFileSync(args.out, JSON.stringify(results, null, 2));

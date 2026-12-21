@@ -526,6 +526,58 @@ fn running(job: &Job) -> bool {
     job.status == JobStatus::Downloading && job.downloaded_bytes.is_some()
 }
 
+#[test]
+fn missing_fixture_is_fatal_only_when_required() {
+    let mut case = std::process::Command::new(std::env::current_exe().unwrap());
+    case.args([
+        "--exact",
+        "lifecycle_tests::an_original_download_saved_as_mkv_reaches_the_folder_and_library",
+        "--nocapture",
+    ])
+    .env("CLAWS_FIXTURE_TOOL", std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+
+    let required = case.env("CLAWS_REQUIRE_FIXTURE_TOOL", "1").output().unwrap();
+    let message = String::from_utf8_lossy(&required.stderr);
+    assert!(!required.status.success() && message.contains("required claws-fixture-tool missing"), "{message}");
+
+    let local = case.env_remove("CLAWS_REQUIRE_FIXTURE_TOOL").output().unwrap();
+    let message = String::from_utf8_lossy(&local.stderr);
+    assert!(local.status.success() && message.contains("skipped: build claws-fixture-tool"), "{message}");
+}
+
+#[test]
+fn queue_view_cut_keeps_completed_jobs_until_removal_without_touching_state_or_files() {
+    let Some(t) = TestApp::new("queue-view-cut") else { return };
+    let first = t.enqueue("https://fixture.invalid/ok-fast/queuesnapshot-first");
+    let second = t.enqueue("https://fixture.invalid/ok-fast/queuesnapshot-second");
+    let a = t.wait_job(&first, |job| job.status == JobStatus::Completed, "first output");
+    let b = t.wait_job(&second, |job| job.status == JobStatus::Completed, "second output");
+    let a_file = PathBuf::from(a.file_path.unwrap());
+    let b_file = PathBuf::from(b.file_path.unwrap());
+    let state = t.state();
+    state.notices.lock().unwrap().push("sentinel-notice".into());
+    let settings_before = serde_json::to_value(&*state.settings.lock().unwrap()).unwrap();
+    let history_before = serde_json::to_value(&*state.history.lock().unwrap()).unwrap();
+    let before = downloader::queue_view_snapshot(&state);
+    assert_eq!(before.jobs.len(), 2);
+    assert!(before.jobs.iter().all(|job| job.revision <= before.watermark));
+
+    downloader::remove(t.handle(), &first).unwrap();
+    let after_one = downloader::queue_view_snapshot(&state);
+    assert_eq!(after_one.watermark, before.watermark + 1);
+    assert_eq!(after_one.jobs.len(), 1);
+    assert_eq!(after_one.jobs[0].id, second);
+
+    downloader::clear_finished(t.handle());
+    let after_bulk = downloader::queue_view_snapshot(&state);
+    assert_eq!(after_bulk.watermark, after_one.watermark + 1);
+    assert!(after_bulk.jobs.is_empty());
+    assert!(a_file.is_file() && b_file.is_file(), "queue removal must retain published files");
+    assert_eq!(serde_json::to_value(&*state.settings.lock().unwrap()).unwrap(), settings_before);
+    assert_eq!(serde_json::to_value(&*state.history.lock().unwrap()).unwrap(), history_before);
+    assert!(state.notices.lock().unwrap().iter().any(|msg| msg == "sentinel-notice"));
+}
+
 fn part_file(workspace: &Path) -> Vec<u8> {
     std::fs::read_dir(workspace)
         .unwrap()

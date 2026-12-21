@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { DownloadEstimate } from "./download-estimates.js";
 import type { DragOutcome } from "./ui/drag-gesture.js";
-import type { JobEvent, JobRemoved, JobsAdded } from "./queue-events.js";
+import type { JobEvent, JobRemoved, JobsAdded, QueueSaveStatus, QueueSnapshot } from "./queue-events.js";
 import type { Resolution, VideoPreset } from "./resolution.js";
 import type { KeptRecord, KeptRepairReport, KeptRevealResult } from "./kept-files.js";
 import type { TranscriptFormat } from "./transcript-options.js";
@@ -258,6 +258,8 @@ export interface ToolProgress {
 }
 
 interface Bootstrap {
+  queueSaveStatus?: QueueSaveStatus;
+  queueWatermark: number;
   settings: Settings;
   jobs: Job[];
   history: HistoryItem[];
@@ -325,6 +327,7 @@ export const api = {
   resolveSpotify: (url: string) => invoke<SpotifyResolution>("resolve_spotify_track", { url }),
   searchSpotify: (track: SpotifyTrack, query: string) => invoke<YouTubeCandidate[]>("search_spotify_matches", { track, query }),
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
+  queueViewSnapshot: () => invoke<QueueSnapshot<Job>>("queue_view_snapshot"),
   appReady: () => invoke<void>("app_ready"),
   quit: () => invoke<void>("quit_app"),
   probe: (url: string) => invoke<ProbeResult>("probe_url", { url }),

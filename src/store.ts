@@ -23,7 +23,7 @@ import { PreviewMemory } from "./preview-session";
 import { isSpotifyInput, type SpotifyMatchSnapshot } from "./spotify-match";
 import { isWorkshopLink } from "./workshop-link";
 import type { WorkshopSession } from "./workshop-session";
-import { JobTable } from "./queue-events";
+import { EVENT_SCHEMA, JobTable, QueueSaveState, QueueSnapshotStage, type QueueSaveStatus, type QueueSnapshot } from "./queue-events";
 import type { LibraryKind, LibraryOrder } from "./library-search";
 
 export type Route = "download" | "queue" | "library" | "settings";
@@ -80,6 +80,9 @@ type Topic =
   | "job"
   /** A job's status changed, or jobs were added or removed: counts may differ. */
   | "jobStatus"
+  | "queueSave"
+  | "queueSnapshot"
+  | "queueSync"
   | "history"
   | "settings"
   /** A save was rejected and some fields went back to their saved values. */
@@ -125,6 +128,13 @@ class Store {
   settings: Settings = defaultSettings;
   /** The download list, kept in creation order from revisioned events. */
   readonly jobs = new JobTable<Job>();
+  readonly queueSave = new QueueSaveState();
+  private readonly queueStage = new QueueSnapshotStage();
+  private queueRefreshScheduled = false;
+
+  get queueRefreshing() {
+    return this.queueStage.waiting;
+  }
   history: HistoryItem[] = [];
   tools: ToolsStatus = { ytdlp: null, ffmpeg: null, deno: null, latestYtdlp: null, jsRuntime: null };
   /** "Not Now" on the setup panel: optional tools are not offered again until the next launch. */
@@ -177,6 +187,7 @@ class Store {
   workshop: WorkshopSession | null = null;
   /** Download showed the Workshop item when it was left. */
   workshopShown = false;
+  workshopRequested = false;
   readonly links = new LinkBatch<ProbeResult>(async (url) => {
     if (isSpotifyInput(url)) {
       throw new Error("Open this Spotify track individually to choose and review a YouTube match. Spotify albums and playlists aren't supported yet.");
@@ -232,12 +243,49 @@ class Store {
   }
 
   async load() {
+    const token = this.queueStage.begin();
     const data = await api.bootstrap();
     this.settings = data.settings;
     this.confirmed = data.settings;
-    this.jobs.load(data.jobs, (job) => job.revision ?? 0);
     this.history = data.history;
+    this.setQueueSaveStatus(data.queueSaveStatus);
+    if (!this.installQueue({ schemaVersion: EVENT_SCHEMA, watermark: data.queueWatermark, jobs: data.jobs }, token)) {
+      this.scheduleQueueRefresh();
+    }
     return data.notices;
+  }
+
+  private installQueue(snapshot: QueueSnapshot<Job>, token: number): boolean {
+    if (!snapshot || !this.queueStage.covers(token, snapshot.watermark) || !this.jobs.installSnapshot(snapshot, (job) => job.revision ?? 0)) return false;
+    this.queueStage.observe(snapshot.watermark);
+    const replay = this.queueStage.finish(token)!;
+    // Seed completion/failure tracking before staged events reach notification code.
+    this.emit("queueSnapshot");
+    this.emit("jobs");
+    this.emit("jobStatus");
+    for (const apply of replay) apply();
+    this.emit("queueSync");
+    return true;
+  }
+
+  private scheduleQueueRefresh(delay = 0) {
+    if (this.queueRefreshScheduled) return;
+    this.queueRefreshScheduled = true;
+    window.setTimeout(() => {
+      const token = this.queueStage.begin();
+      void api.queueViewSnapshot()
+        .then((snapshot) => this.installQueue(snapshot, token))
+        // Keep the last known view and wait for a new authoritative cut.
+        .catch(() => false)
+        .finally(() => {
+          this.queueRefreshScheduled = false;
+          if (this.queueStage.waiting) this.scheduleQueueRefresh(1000);
+        });
+    }, delay);
+  }
+
+  setQueueSaveStatus(status: QueueSaveStatus | undefined) {
+    if (this.queueSave.accept(status)) this.emit("queueSave");
   }
 
   /** Checks the tools in the background; the first frame never waits for this. */
@@ -253,6 +301,9 @@ class Store {
 
   /** One job changed (a `job-update` event). Older or repeated revisions are ignored. */
   updateJob(event: JobEvent<Job>) {
+    if (event?.schemaVersion !== EVENT_SCHEMA || typeof event.jobId !== "string" || event.jobId !== event.job?.id) return;
+    this.queueStage.observe(event.revision);
+    if (this.queueStage.hold(1, () => this.updateJob(event))) return;
     const change = this.jobs.apply(event);
     if (change.kind === "ignored") return;
     if (change.kind === "added") {
@@ -268,6 +319,11 @@ class Store {
 
   /** Jobs added together: the `jobs-added` event, and the enqueue reply (the same batch). */
   addJobs(batch: JobsAdded<Job>) {
+    if (batch?.schemaVersion !== EVENT_SCHEMA || !Array.isArray(batch.jobs) || batch.jobs.length === 0) return;
+    for (const event of batch.jobs) {
+      if (event?.schemaVersion === EVENT_SCHEMA && typeof event.jobId === "string" && event.jobId === event.job?.id) this.queueStage.observe(event.revision);
+    }
+    if (this.queueStage.hold(batch.jobs.length, () => this.addJobs(batch))) return;
     const result = this.jobs.applyBatch(batch);
     if (result.added.length > 0 || result.moved) this.emit("jobs");
     if (result.added.length > 0 || result.statusChanged) this.emit("jobStatus");
@@ -275,7 +331,16 @@ class Store {
   }
 
   removeJob(event: JobRemoved) {
-    if (!this.jobs.remove(event)) return;
+    if (event?.schemaVersion !== EVENT_SCHEMA || typeof event.jobId !== "string") return;
+    this.queueStage.observe(event.revision);
+    if (this.queueStage.hold(1, () => this.removeJob(event))) return;
+    const removed = this.jobs.remove(event);
+    if (this.jobs.needsSnapshot) {
+      this.queueStage.begin();
+      this.emit("queueSync");
+      this.scheduleQueueRefresh();
+    }
+    if (!removed) return;
     this.emit("jobs");
     this.emit("jobStatus");
   }

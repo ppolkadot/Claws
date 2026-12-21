@@ -38,7 +38,11 @@ class FakeElement {
     this.tabIndex = this.tagName === "BUTTON" ? 0 : -1;
     this.disabled = false;
     this.autofocus = false;
-    this.style = { setProperty() {} };
+    const inline = new Map();
+    this.style = {
+      setProperty(name, value) { inline.set(name, String(value)); },
+      getPropertyValue(name) { return inline.get(name) ?? ""; },
+    };
     this.classList = { add() {}, remove() {} };
     this._text = "";
     if (this.tagName === "DIALOG") this.open = false;
@@ -57,6 +61,9 @@ class FakeElement {
   }
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
   }
 
   appendChild(child) {

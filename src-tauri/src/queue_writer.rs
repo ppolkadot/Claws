@@ -31,8 +31,29 @@ pub struct QueueSnapshot {
     pub jobs: Vec<Job>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SavePhase {
+    #[default]
+    Ready,
+    Failed,
+    Recovering,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSaveStatus {
+    sequence: u64,
+    phase: SavePhase,
+}
+
+type SaveStatusFn = Box<dyn Fn(QueueSaveStatus) + Send>;
+
 #[derive(Default)]
 struct Progress {
+    save_status: QueueSaveStatus,
+    #[cfg(test)]
+    retry_waiting: bool,
     /// Highest revision anyone asked to have saved.
     requested: u64,
     /// Highest revision known to be on disk.
@@ -47,6 +68,17 @@ struct Progress {
     failed_attempt: u64,
     last_error: String,
     stopped: bool,
+}
+
+impl Progress {
+    fn set_save_phase(&mut self, phase: SavePhase) -> Option<QueueSaveStatus> {
+        if self.save_status.phase == phase {
+            return None;
+        }
+        self.save_status.phase = phase;
+        self.save_status.sequence += 1;
+        Some(self.save_status)
+    }
 }
 
 struct Shared {
@@ -64,7 +96,12 @@ pub struct QueueWriter {
 }
 
 impl QueueWriter {
-    pub fn start(mut save: SaveFn, report: ReportFn) -> Self {
+    #[cfg(test)]
+    pub fn start(save: SaveFn, report: ReportFn) -> Self {
+        Self::start_with_status(save, report, Box::new(|_| {}))
+    }
+
+    pub fn start_with_status(mut save: SaveFn, report: ReportFn, publish: SaveStatusFn) -> Self {
         let shared = Arc::new(Shared {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
@@ -99,25 +136,59 @@ impl QueueWriter {
                     Ok(revision) => {
                         p.durable = p.durable.max(revision);
                         p.failing = false;
+                        let phase = if p.save_status.phase != SavePhase::Ready && p.requested > p.durable {
+                            SavePhase::Recovering
+                        } else {
+                            SavePhase::Ready
+                        };
+                        let status = p.set_save_phase(phase);
                         worker.changed.notify_all();
+                        drop(p);
+                        if let Some(status) = status {
+                            publish(status);
+                        }
                     }
                     Err(error) => {
                         let first = !p.failing;
                         p.failing = true;
                         p.failed_attempt = p.attempts;
                         p.last_error = error.clone();
+                        let status = p.set_save_phase(SavePhase::Failed);
                         // Barriers waiting on this attempt fail now; the change stays dirty
                         // and is retried.
                         worker.changed.notify_all();
                         drop(p);
+                        if let Some(status) = status {
+                            publish(status);
+                        }
                         if first {
                             report(error);
                         }
                         let p = worker.progress.lock().unwrap();
+                        // A stop already visible here makes this failed attempt the last one.
                         if p.stopped {
                             return;
                         }
-                        let _ = worker.changed.wait_timeout(p, RETRY_AFTER_FAILURE);
+                        // Honor urgency raised during reporting. Ordinary notifications keep
+                        // the deadline; a stop during this wait allows one final attempt.
+                        #[cfg(test)]
+                        let p = {
+                            let mut p = p;
+                            p.retry_waiting = !p.urgent && !p.stopped;
+                            worker.changed.notify_all();
+                            p
+                        };
+                        let (guard, _) = worker
+                            .changed
+                            .wait_timeout_while(p, RETRY_AFTER_FAILURE, |p| !p.urgent && !p.stopped)
+                            .unwrap();
+                        #[cfg(test)]
+                        let guard = {
+                            let mut guard = guard;
+                            guard.retry_waiting = false;
+                            guard
+                        };
+                        drop(guard);
                     }
                 }
             })
@@ -126,6 +197,10 @@ impl QueueWriter {
             shared,
             thread: Mutex::new(Some(thread)),
         }
+    }
+
+    pub fn save_status(&self) -> QueueSaveStatus {
+        self.shared.progress.lock().unwrap().save_status
     }
 
     /// Asks for `revision` (or newer) to be saved, within the coalescing delay unless urgent.
@@ -766,6 +841,189 @@ mod tests {
         assert!(writer.flush(1, Duration::from_secs(10)).is_ok());
         assert_eq!(reports.lock().unwrap().as_slice(), ["disk full"]);
         writer.stop();
+    }
+
+    #[test]
+    fn an_urgent_request_during_failure_reporting_skips_backoff() {
+        let (reporting_tx, reporting_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (retried_tx, retried_rx) = std::sync::mpsc::channel();
+        let mut first = true;
+        let writer = QueueWriter::start(
+            Box::new(move || {
+                if std::mem::take(&mut first) {
+                    return Err("disk full".into());
+                }
+                let _ = retried_tx.send(());
+                Ok(2)
+            }),
+            Box::new(move |_| {
+                let _ = reporting_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        );
+        writer.request(1, true);
+        let reported = reporting_rx.recv_timeout(Duration::from_secs(5));
+        if reported.is_ok() {
+            writer.request(2, true);
+        }
+        let _ = release_tx.send(());
+        let retry = retried_rx.recv_timeout(RETRY_AFTER_FAILURE / 2);
+        writer.stop();
+        reported.expect("the first failure reaches the reporter");
+        retry.expect("an urgent request must not wait for the retry backoff");
+        assert_eq!(writer.durable(), 2);
+    }
+
+    #[test]
+    fn retry_backoff_keeps_its_deadline_across_ordinary_requests() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        let (retry_tx, retry_rx) = channel();
+        let mut failed_at: Option<Instant> = None;
+        let (writer, _) = writer_with(move || {
+            if let Some(failed) = failed_at {
+                let _ = retry_tx.send(failed.elapsed());
+                return Ok(2);
+            }
+            failed_at = Some(Instant::now());
+            Err("disk full".into())
+        });
+
+        let failure = writer.flush(1, Duration::from_secs(5));
+        // Repeat notifications so none needs to coincide with entry into backoff.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let retry = loop {
+            writer.request(2, false);
+            match retry_rx.recv_timeout(Duration::from_millis(50)) {
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                result => break result,
+            }
+        };
+        writer.stop();
+
+        assert_eq!(failure, Err("disk full".to_string()));
+        let elapsed = retry.expect("ordinary requests kept postponing the retry");
+        assert!(elapsed >= RETRY_AFTER_FAILURE, "ordinary request shortened backoff to {elapsed:?}");
+        assert_eq!(writer.durable(), 2);
+    }
+
+    #[test]
+    fn queue_save_status_uses_a_stable_wire_shape_without_error_paths() {
+        let status = QueueSaveStatus { sequence: 1, phase: SavePhase::Failed };
+        assert_eq!(serde_json::to_value(status).unwrap(), serde_json::json!({"sequence":1,"phase":"failed"}));
+    }
+
+    #[test]
+    fn queue_save_status_is_fetchable_and_tracks_partial_recovery() {
+        use std::sync::mpsc::channel;
+        let (status_tx, status_rx) = channel();
+        let (report_tx, report_rx) = channel();
+        let (recover_tx, recover_rx) = channel();
+        let (finish_tx, finish_rx) = channel();
+        let mut calls = 0;
+        let writer = QueueWriter::start_with_status(
+            Box::new(move || {
+                calls += 1;
+                match calls {
+                    1 => Err("disk full".into()),
+                    2 => {
+                        recover_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(1)
+                    }
+                    _ => {
+                        finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(2)
+                    }
+                }
+            }),
+            Box::new(move |_| { let _ = report_tx.send(()); }),
+            Box::new(move |status| { let _ = status_tx.send(status); }),
+        );
+        writer.request(1, true);
+        let reported = report_rx.recv_timeout(Duration::from_secs(5));
+        // Like a client attaching after startup: no event listener was needed to fetch it.
+        let startup = writer.save_status();
+        writer.request(2, true);
+        let _ = recover_tx.send(());
+        let failed_event = status_rx.recv_timeout(Duration::from_millis(750));
+        let recovering_event = if failed_event.is_ok() {
+            status_rx.recv_timeout(Duration::from_secs(5)).ok()
+        } else {
+            None
+        };
+        let partial = writer.save_status();
+        let _ = finish_tx.send(());
+        writer.stop();
+        let ready_event = status_rx.try_recv().ok();
+        reported.expect("initial failure reached the reporter");
+        assert_eq!(startup, QueueSaveStatus { sequence: 1, phase: SavePhase::Failed });
+        assert_eq!(failed_event.unwrap(), startup);
+        assert_eq!(partial, QueueSaveStatus { sequence: 2, phase: SavePhase::Recovering });
+        assert_eq!(recovering_event, Some(partial));
+        assert_eq!(writer.save_status(), QueueSaveStatus { sequence: 3, phase: SavePhase::Ready });
+        assert_eq!(ready_event, Some(writer.save_status()));
+    }
+
+    #[test]
+    fn a_flush_requested_during_an_inflight_failure_saves_the_new_revision() {
+        use std::sync::mpsc::channel;
+        let (began_tx, began_rx) = channel();
+        let (fail_tx, fail_rx) = channel();
+        let mut first = true;
+        let (writer, _) = writer_with(move || {
+            if std::mem::take(&mut first) {
+                began_tx.send(()).unwrap();
+                fail_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                return Err("disk full".into());
+            }
+            Ok(2)
+        });
+        writer.request(1, true);
+        let began = began_rx.recv_timeout(Duration::from_secs(5));
+        let result = std::thread::scope(|scope| {
+            let call = scope.spawn(|| writer.flush(2, RETRY_AFTER_FAILURE));
+            let progress = writer.shared.progress.lock().unwrap();
+            let (progress, _) = writer.shared.changed
+                .wait_timeout_while(progress, Duration::from_secs(1), |p| p.requested < 2)
+                .unwrap();
+            let requested = progress.requested;
+            drop(progress);
+            let _ = fail_tx.send(());
+            (requested, call.join().unwrap())
+        });
+        writer.stop();
+        began.expect("attempt one captured the old revision");
+        assert_eq!(result, (2, Ok(())));
+        assert_eq!(writer.durable(), 2);
+    }
+
+    #[test]
+    fn stopping_during_backoff_allows_one_final_failure_then_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (writer, _) = writer_with(move || {
+            if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err("disk full".into())
+            } else {
+                // Bound the test even if a regression causes more attempts.
+                Ok(1)
+            }
+        });
+        writer.request(1, true);
+        let progress = writer.shared.progress.lock().unwrap();
+        let (progress, _) = writer.shared.changed
+            .wait_timeout_while(progress, Duration::from_secs(5), |p| !p.retry_waiting)
+            .unwrap();
+        let in_first_backoff = progress.retry_waiting && progress.attempts == 1;
+        drop(progress);
+        let stop_started = Instant::now();
+        writer.stop();
+        assert!(in_first_backoff, "worker never reached the first retry wait");
+        assert!(stop_started.elapsed() < RETRY_AFTER_FAILURE, "stop waited through retry backoff");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(writer.durable(), 0);
     }
 
     #[test]

@@ -5,11 +5,40 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { JobTable, StartupEvents } from "../../.test-build/queue-events.js";
+import { JobTable, QueueSaveState, StartupEvents } from "../../.test-build/queue-events.js";
+
+test("a startup save failure persists until the queue catches up", () => {
+  const state = new QueueSaveState();
+  assert.equal(state.accept({ sequence: 1, phase: "failed" }), true);
+  assert.equal(state.phase, "failed");
+  assert.equal(state.accept({ sequence: 2, phase: "recovering" }), true);
+  assert.equal(state.phase, "recovering");
+  assert.equal(state.accept({ sequence: 3, phase: "ready" }), true);
+  assert.equal(state.phase, "ready");
+});
+
+test("an event received during bootstrap wins over an old fetch and a delayed healthy event", () => {
+  const state = new QueueSaveState();
+  assert.equal(state.accept({ sequence: 5, phase: "failed" }), true);
+  assert.equal(state.accept({ sequence: 3, phase: "ready" }), false);
+  assert.equal(state.accept({ sequence: 4, phase: "ready" }), false);
+  assert.equal(state.accept({ sequence: 5, phase: "failed" }), false);
+  assert.equal(state.phase, "failed");
+});
+
 
 const job = (id, createdAt, status = "queued", extra = {}) => ({ id, createdAt, status, progress: 0, ...extra });
 const event = (j, revision, schemaVersion = 1) => ({ schemaVersion, jobId: j.id, revision, job: j });
 const batch = (events) => ({ schemaVersion: 1, jobs: events });
+
+test("missing or invalid queue save status never hides a valid warning", () => {
+  const state = new QueueSaveState();
+  assert.equal(state.accept({ sequence: 1, phase: "failed" }), true);
+  assert.equal(state.accept(undefined), false);
+  assert.equal(state.accept({ sequence: 3, phase: "unknown" }), false);
+  assert.equal(state.phase, "failed");
+  assert.equal(state.accept({ sequence: 2, phase: "ready" }), true);
+});
 
 test("startup replays recovery and removal after bootstrap, then accepts live events", () => {
   const table = new JobTable();

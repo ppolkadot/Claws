@@ -293,8 +293,7 @@ fn next_revision(state: &AppState) -> u64 {
     state.job_revision.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-fn emit_removed(app: &AppHandle, id: &str) {
-    let revision = next_revision(&app.state::<AppState>());
+fn emit_removed(app: &AppHandle, id: &str, revision: u64) {
     let _ = app.emit("job-removed", JobRemoved { schema_version: EVENT_SCHEMA, job_id: id, revision });
 }
 
@@ -401,8 +400,8 @@ async fn flush_queue_async(app: &AppHandle) -> Result<()> {
 
 pub fn start_queue_writer(app: &AppHandle) -> crate::queue_writer::QueueWriter {
     let writer_app = app.clone();
-    let report_app = app.clone();
-    crate::queue_writer::QueueWriter::start(
+    let status_app = app.clone();
+    crate::queue_writer::QueueWriter::start_with_status(
         Box::new(move || {
             let state = writer_app.state::<AppState>();
             let mut revision = 0;
@@ -414,7 +413,10 @@ pub fn start_queue_writer(app: &AppHandle) -> crate::queue_writer::QueueWriter {
             .map(|()| revision)
             .map_err(|e| e.to_string())
         }),
-        Box::new(move |e| notify(&report_app, format!("Claws could not save the queue: {e}"))),
+        Box::new(|error| eprintln!("Claws could not save the queue: {error}")),
+        Box::new(move |status| {
+            let _ = status_app.emit("queue-save-status", status);
+        }),
     )
 }
 
@@ -478,8 +480,11 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     let state = app.state::<AppState>();
     // Revisions continue above anything saved, so the interface never sees one go back.
     let highest = saved.iter().map(|j| j.revision).max().unwrap_or(0);
-    state.job_revision.store(highest, Ordering::SeqCst);
-    *state.jobs.lock().unwrap() = saved;
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        state.job_revision.store(highest, Ordering::SeqCst);
+        *jobs = saved;
+    }
     // Claim all recovery jobs before returning: Resume/pump cannot start another
     // worker for one while its identity is being checked in the background.
     for (id, _) in &recovered {
@@ -559,8 +564,27 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     })
 }
 
+#[cfg(test)]
 pub fn list(app: &AppHandle) -> Vec<Job> {
     app.state::<AppState>().jobs.lock().unwrap().clone()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueViewSnapshot {
+    schema_version: u16,
+    pub watermark: u64,
+    pub jobs: Vec<Job>,
+}
+
+/// This cut includes finished jobs and has no side effects on startup data.
+pub fn queue_view_snapshot(state: &AppState) -> QueueViewSnapshot {
+    let jobs = state.jobs.lock().unwrap();
+    QueueViewSnapshot {
+        schema_version: EVENT_SCHEMA,
+        watermark: state.job_revision.load(Ordering::SeqCst),
+        jobs: jobs.clone(),
+    }
 }
 
 pub fn enqueue(app: &AppHandle, items: Vec<EnqueueItem>, mut options: DownloadOptions) -> Result<JobsAdded> {
@@ -1085,8 +1109,15 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
         // Recorded before the job disappears: the queue entry is what finds its files.
         register_cleanup(app, &leftovers).map_err(|e| AppError::msg(format!("{e} The download was not removed.")))?;
     }
-    state.jobs.lock().unwrap().retain(|j| j.id != id);
-    emit_removed(app, id);
+    let revision = {
+        let mut jobs = state.jobs.lock().unwrap();
+        let before = jobs.len();
+        jobs.retain(|j| j.id != id);
+        (before != jobs.len()).then(|| next_revision(&state))
+    };
+    if let Some(revision) = revision {
+        emit_removed(app, id, revision);
+    }
     persist_queue(app);
     if clean {
         spawn_cleanup(app, leftovers);
@@ -1096,18 +1127,21 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
 
 pub fn clear_finished(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let removed: Vec<String> = {
+    let removed = {
         let mut jobs = state.jobs.lock().unwrap();
-        let ids = jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Completed | JobStatus::Cancelled))
-            .map(|j| j.id.clone())
-            .collect();
-        jobs.retain(|j| !matches!(j.status, JobStatus::Completed | JobStatus::Cancelled));
-        ids
+        let mut removed = Vec::new();
+        jobs.retain(|job| {
+            if matches!(job.status, JobStatus::Completed | JobStatus::Cancelled) {
+                removed.push((job.id.clone(), next_revision(&state)));
+                false
+            } else {
+                true
+            }
+        });
+        removed
     };
-    for id in removed {
-        emit_removed(app, &id);
+    for (id, revision) in removed {
+        emit_removed(app, &id, revision);
     }
     persist_queue(app);
 }
@@ -1155,10 +1189,12 @@ pub fn shutdown(app: &AppHandle) {
                 job.cancel_requested = true;
                 leftovers.push(PendingCleanup::of(job));
                 job.partial_files.clear();
+                job.revision = next_revision(&state);
             } else if job.status.is_active() || job.status == JobStatus::Queued {
                 job.status = JobStatus::Paused;
                 job.speed = None;
                 job.eta = None;
+                job.revision = next_revision(&state);
             }
         }
     }
@@ -1269,7 +1305,7 @@ impl Outcome {
 
 async fn execute(app: &AppHandle, id: &str, allow_cache: bool) -> Outcome {
     let state = app.state::<AppState>();
-    let Some(job) = list(app).into_iter().find(|j| j.id == id) else {
+    let Some(job) = find_job(app, id) else {
         return Outcome::failed("Job no longer exists.");
     };
     if job.status != JobStatus::Downloading {

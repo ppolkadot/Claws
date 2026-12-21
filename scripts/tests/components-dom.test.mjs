@@ -3,12 +3,52 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { chipRadio, confirmSheet } from "../../.test-build/ui/components.js";
+import { chipRadio, confirmSheet, segmented } from "../../.test-build/ui/components.js";
+import { progressBar } from "../../.test-build/ui/layout.js";
 import { subtitleChips } from "../../.test-build/ui/subtitle-chips.js";
 import { MAX_SUBTITLE_LANGS } from "../../.test-build/transcript-options.js";
 import { FakeEvent, findAll, installFakeDom, keydown } from "./fake-dom.mjs";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("Workshop segments reject live-disabled click and arrow activation and recover", () => {
+  const document = installFakeDom();
+  const selected = [];
+  const group = segmented("Size", [
+    { value: "low", label: "720p" },
+    { value: "high", label: "1080p" },
+  ], "low", value => selected.push(value));
+  document.body.appendChild(group.el);
+  const [low, high] = findAll(group.el, n => n.tagName === "BUTTON");
+  low.focus();
+  high.setAttribute("aria-disabled", "true");
+  high.click();
+  low.dispatchEvent(keydown("ArrowRight"));
+  assert.deepEqual(selected, []);
+  assert.equal(document.activeElement, low);
+  assert.equal(low.getAttribute("aria-checked"), "true");
+  assert.equal(group.el.style.getPropertyValue("--i"), "0");
+  high.removeAttribute("aria-disabled");
+  low.dispatchEvent(keydown("ArrowRight"));
+  assert.deepEqual(selected, ["high"]);
+  assert.equal(document.activeElement, high);
+});
+
+test("indeterminate progress exposes a role and name without inventing a percentage", () => {
+  installFakeDom();
+  const bar = progressBar(null, "Workshop export progress");
+  assert.equal(bar.getAttribute("role"), "progressbar");
+  assert.equal(bar.getAttribute("aria-label"), "Workshop export progress");
+  assert.equal(bar.getAttribute("aria-valuenow"), null);
+});
+
+test("a confirmation names its explanatory message", () => {
+  const { dialog } = openSheet();
+  const id = dialog.getAttribute("aria-describedby");
+  assert.ok(id);
+  assert.equal(findAll(dialog, node => node.getAttribute("id") === id)[0].textContent, "This cannot be undone.");
+});
+
 
 /** Opens a confirmation and reports whether (and with what) it has resolved. */
 function openSheet(options = {}) {

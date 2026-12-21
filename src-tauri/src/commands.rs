@@ -26,19 +26,30 @@ use crate::window;
 pub struct Bootstrap {
     pub settings: Settings,
     pub jobs: Vec<Job>,
+    pub queue_watermark: u64,
+    pub queue_save_status: crate::queue_writer::QueueSaveStatus,
     pub history: Vec<HistoryItem>,
     /// Startup problems to show once (damaged data files, no desktop blur).
     pub notices: Vec<String>,
 }
 
 #[tauri::command]
-pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> Bootstrap {
+pub fn bootstrap(state: State<'_, AppState>) -> Bootstrap {
+    let queue = downloader::queue_view_snapshot(&state);
+    let queue_save_status = state.queue_writer.save_status();
     Bootstrap {
         settings: state.settings.lock().unwrap().clone(),
-        jobs: downloader::list(&app),
+        jobs: queue.jobs,
+        queue_watermark: queue.watermark,
+        queue_save_status,
         history: state.history.lock().unwrap().clone(),
         notices: std::mem::take(&mut *state.notices.lock().unwrap()),
     }
+}
+
+#[tauri::command]
+pub fn queue_view_snapshot(state: State<'_, AppState>) -> downloader::QueueViewSnapshot {
+    downloader::queue_view_snapshot(&state)
 }
 
 /// Ctrl+Q: really quit, through the shutdown path.

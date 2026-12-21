@@ -35,7 +35,7 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
   const meta = ["Wallpaper Engine", item.wallpaperType, item.fileSize ? formatBytes(item.fileSize) : null].filter(Boolean).join(" · ");
   const preview = h(
     "section",
-    { class: "preview glass", attrs: { "aria-label": "Workshop item" } },
+    { class: "preview glass", attrs: { "aria-label": "Workshop item", tabindex: -1 } },
     thumbnailEl(item.previewUrl, "preview-thumb"),
     h(
       "div",
@@ -144,7 +144,7 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
       replace(sizeControl, sizeSeg.el);
     }
     sizeSeg?.set(String(session.size?.height ?? ""));
-    sizeSeg?.el.querySelectorAll("button").forEach((b) => b.setAttribute("aria-disabled", session.running || b.getAttribute("aria-disabled") === "true" ? "true" : "false"));
+    sizeSeg?.el.querySelectorAll("button").forEach((b, index) => b.setAttribute("aria-disabled", String(session.running || !sizes[index]?.available)));
   }
   const sizeRow = row("Size", sizeControl, h("span", { class: "row-note", attrs: { id: "workshop-size-note" } }));
   const fpsSeg = segmented<string>(
@@ -166,12 +166,20 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
   const saveTo = h("span", { class: "save-to" });
   const save: HTMLButtonElement = button({ label: "Save ZIP", variant: "primary", onClick: () => void start() });
   const cancel: HTMLButtonElement = button({ label: "Cancel", variant: "secondary", onClick: () => session.cancel() });
+  // A held Enter on Save must not also activate Cancel after focus moves there.
+  for (const control of [save, cancel]) {
+    control.addEventListener("keydown", (event) => {
+      if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+    });
+  }
   const actions = h("div", { class: "actions" }, saveTo, reason, cancel, save);
 
   // The export tracker: one status line in the Queue's style, and the 4px bar. It stays after
   // the export ends, so the result is read where the progress was.
-  const bar = progressBar(null);
-  const stageText = h("span", { class: "job-status", attrs: { role: "status", "aria-live": "polite" } });
+  const bar = progressBar(null, "Workshop export progress");
+  const stageText = h("span", { class: "job-status" });
+  const liveStage = h("span", { class: "visually-hidden", attrs: { role: "status" } });
+  let announcedStage = "";
   const running = h("div", { class: "workshop-progress", attrs: { "data-status": "running" } }, stageText, bar);
   const outcome = h("div", { class: "workshop-outcome" });
 
@@ -259,6 +267,8 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
     if (!tracking) {
       shown = undefined;
       lastPhase = state.phase;
+      announcedStage = "";
+      if (liveStage.textContent) liveStage.textContent = "";
       return;
     }
     const changed = lastPhase !== state.phase;
@@ -280,6 +290,13 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
       fraction = session.lastFraction ?? 0;
       text = state.phase === "cancelled" ? "Cancelled" : "Didn't finish";
       status = state.phase;
+    }
+    const stageKey = state.phase === "running" ? `running:${state.progress.stage}` : state.phase;
+    if (stageKey !== announcedStage) {
+      announcedStage = stageKey;
+      liveStage.textContent = state.phase === "running"
+        ? stageLine({ ...state.progress, done: null, total: null, bytes: null, etaMs: null })
+        : state.phase === "saved" ? "Wallpaper export saved." : text;
     }
     paintJobStatus(stageText, text, state.phase === "saved", changed, () => icon("check", 12));
     const next: ProgressState = { status, progress: fraction ?? 0, progressKnown: fraction !== null };
@@ -342,17 +359,23 @@ export function mountWorkshop(session: WorkshopSession): WorkshopView {
     reason.hidden = busy || !missing;
     saveTo.textContent = `Saves to ${folderName(store.settings.outputDir)}`;
     saveTo.hidden = Boolean(missing) && !busy;
+    const focused = document.activeElement;
     save.hidden = busy;
     save.disabled = Boolean(missing);
     const saveLabel = save.querySelector("span");
     if (saveLabel) saveLabel.textContent = `Save ${session.format.toUpperCase()}`;
     cancel.hidden = !busy;
+    if (focused === save && save.hidden) cancel.focus({ preventScroll: true });
+    if (focused === cancel && cancel.hidden) {
+      if (!save.disabled) save.focus({ preventScroll: true });
+      else preview.focus({ preventScroll: true });
+    }
 
     paintTracker();
     paintOutcome();
   }
 
-  const el = h("section", { class: "workshop-panel" }, preview, required, sectionTitle("Options"), options, recordNote, running, actions, outcome);
+  const el = h("section", { class: "workshop-panel" }, preview, required, sectionTitle("Options"), options, recordNote, liveStage, running, actions, outcome);
   // While an export runs, almost every change is a progress event: only the tracker is redrawn for
   // those, never the whole panel.
   const staticState = () =>

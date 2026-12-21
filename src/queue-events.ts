@@ -1,4 +1,26 @@
 // The download list as the backend describes it, built from revisioned events.
+
+export type QueueSavePhase = "ready" | "failed" | "recovering";
+
+export interface QueueSaveStatus {
+  sequence: number;
+  phase: QueueSavePhase;
+}
+
+// Snapshot and events share the writer's sequence, not the job event revision.
+export class QueueSaveState {
+  private sequence = -1;
+  phase: QueueSavePhase = "ready";
+
+  accept(status: QueueSaveStatus | null | undefined): boolean {
+    if (!status || !["ready", "failed", "recovering"].includes(status.phase)
+      || !validRevision(status.sequence) || status.sequence <= this.sequence) return false;
+    this.sequence = status.sequence;
+    this.phase = status.phase;
+    return true;
+  }
+}
+
 //
 // Every observable change to a job carries a revision taken under the backend's jobs lock.
 // Events can arrive late or twice (the enqueue reply and the jobs-added event describe the
@@ -8,6 +30,75 @@
 // Pure and DOM-free so it can be tested on its own (scripts/tests/queue-events.test.mjs).
 
 export const EVENT_SCHEMA = 1;
+
+export interface QueueSnapshot<T> {
+  schemaVersion: number;
+  watermark: number;
+  jobs: T[];
+}
+
+function validRevision(revision: number): boolean {
+  return Number.isSafeInteger(revision) && revision >= 0;
+}
+
+/** While a snapshot is loading, hold a bounded tail of all queue inputs, including replies. */
+export class QueueSnapshotStage {
+  private actions: Array<() => void> = [];
+  private size = 0;
+  private generation = 0;
+  private staging = true;
+  private seen = 0;
+  private required = 0;
+
+  constructor(private readonly limit = 4096) {}
+
+  get waiting(): boolean {
+    return this.staging;
+  }
+
+  observe(revision: number) {
+    if (validRevision(revision)) this.seen = Math.max(this.seen, revision);
+  }
+
+  begin(): number {
+    this.staging = true;
+    this.required = this.seen;
+    return ++this.generation;
+  }
+
+  covers(token: number, watermark: number): boolean {
+    return this.current(token) && validRevision(watermark) && watermark >= this.required;
+  }
+
+  hold(cost: number, replay: () => void): boolean {
+    if (!this.staging) return false;
+    const count = Math.max(1, cost);
+    if (count > this.limit - this.size) {
+      // The in-flight read might be older than the lost events. Only a new read can
+      // establish coverage. The dropped events were produced before that next call.
+      this.generation++;
+      this.actions = [];
+      this.size = 0;
+      return true;
+    }
+    this.size += count;
+    this.actions.push(replay);
+    return true;
+  }
+
+  current(token: number): boolean {
+    return this.staging && token === this.generation;
+  }
+
+  finish(token: number): Array<() => void> | null {
+    if (!this.current(token)) return null;
+    const actions = this.actions;
+    this.actions = [];
+    this.size = 0;
+    this.staging = false;
+    return actions;
+  }
+}
 
 /** Subscribe before bootstrap, then replay changes after its snapshot is installed. */
 export class StartupEvents {
@@ -70,17 +161,43 @@ export class JobTable<T extends Ordered> {
   private jobs = new Map<string, T>();
   private revisions = new Map<string, number>();
   private tombstones = new Map<string, number>();
+  private floor = 0;
+  private highestApplied = 0;
   /** Ids in display order (jobs moved to the top first, then creation time, then id). */
   private order: string[] = [];
   private listCache: T[] | null = null;
   /** Events refused because of their schema; the caller may report them. */
   rejected = 0;
 
-  /** Replaces everything with a snapshot (the bootstrap). */
+  /** Only an authoritative cut can retire tombstones. An old cut cannot replace newer data. */
+  installSnapshot(snapshot: QueueSnapshot<T>, revisionOf: (job: T) => number): boolean {
+    if (snapshot?.schemaVersion !== EVENT_SCHEMA || !validRevision(snapshot.watermark) || snapshot.watermark < this.highestApplied) return false;
+    if (!Array.isArray(snapshot.jobs)) return false;
+    const ids = new Set<string>();
+    for (const job of snapshot.jobs) {
+      if (!job || typeof job.id !== "string" || ids.has(job.id)) return false;
+      const revision = revisionOf(job);
+      if (!validRevision(revision) || revision > snapshot.watermark) return false;
+      ids.add(job.id);
+    }
+    this.load(snapshot.jobs, revisionOf);
+    this.floor = snapshot.watermark;
+    this.highestApplied = snapshot.watermark;
+    return true;
+  }
+
+  get needsSnapshot(): boolean {
+    return this.tombstones.size >= TOMBSTONE_LIMIT;
+  }
+
+  /** Installs rows in tests and as part of an authoritative snapshot. */
   load(jobs: T[], revisionOf: (job: T) => number) {
     this.jobs = new Map(jobs.map((job) => [job.id, job]));
     this.revisions = new Map(jobs.map((job) => [job.id, revisionOf(job)]));
     this.tombstones.clear();
+    this.floor = 0;
+    this.highestApplied = 0;
+    for (const revision of this.revisions.values()) this.highestApplied = Math.max(this.highestApplied, revision);
     this.order = [...jobs].sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0)).map((job) => job.id);
     this.listCache = null;
   }
@@ -104,16 +221,17 @@ export class JobTable<T extends Ordered> {
   }
 
   apply(event: JobEvent<T>): Change {
-    if (event.schemaVersion !== EVENT_SCHEMA || event.jobId !== event.job?.id) {
+    if (event?.schemaVersion !== EVENT_SCHEMA || !validRevision(event.revision) || typeof event.jobId !== "string" || event.jobId !== event.job?.id) {
       this.rejected += 1;
       return { kind: "ignored" };
     }
-    if (this.tombstones.has(event.jobId)) return { kind: "ignored" };
+    if (this.needsSnapshot || event.revision <= this.floor || this.tombstones.has(event.jobId)) return { kind: "ignored" };
     const known = this.revisions.get(event.jobId);
     if (known !== undefined && event.revision <= known) return { kind: "ignored" };
     const previous = this.jobs.get(event.jobId);
     this.jobs.set(event.jobId, event.job);
     this.revisions.set(event.jobId, event.revision);
+    this.highestApplied = Math.max(this.highestApplied, event.revision);
     if (!previous) {
       this.insert(event.job);
       return { kind: "added" };
@@ -136,7 +254,7 @@ export class JobTable<T extends Ordered> {
 
   applyBatch(batch: JobsAdded<T>): { added: string[]; updated: string[]; statusChanged: boolean; moved: boolean } {
     const result = { added: [] as string[], updated: [] as string[], statusChanged: false, moved: false };
-    if (batch.schemaVersion !== EVENT_SCHEMA) {
+    if (batch?.schemaVersion !== EVENT_SCHEMA || !Array.isArray(batch.jobs)) {
       this.rejected += 1;
       return result;
     }
@@ -153,18 +271,16 @@ export class JobTable<T extends Ordered> {
   }
 
   remove(event: JobRemoved): boolean {
-    if (event.schemaVersion !== EVENT_SCHEMA) {
+    if (event?.schemaVersion !== EVENT_SCHEMA || !validRevision(event.revision) || typeof event.jobId !== "string") {
       this.rejected += 1;
       return false;
     }
+    if (this.needsSnapshot || event.revision <= this.floor || this.tombstones.has(event.jobId)) return false;
     const known = this.revisions.get(event.jobId);
     // Ids are never reused, but a stale removal is still ignored, symmetric with apply().
-    if (known !== undefined && event.revision < known) return false;
+    if (known !== undefined && event.revision <= known) return false;
     this.tombstones.set(event.jobId, event.revision);
-    if (this.tombstones.size > TOMBSTONE_LIMIT) {
-      const oldest = this.tombstones.keys().next().value;
-      if (oldest !== undefined) this.tombstones.delete(oldest);
-    }
+    this.highestApplied = Math.max(this.highestApplied, event.revision);
     this.revisions.delete(event.jobId);
     if (!this.jobs.delete(event.jobId)) return false;
     this.order.splice(this.order.indexOf(event.jobId), 1);

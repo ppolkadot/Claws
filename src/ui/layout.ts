@@ -26,8 +26,8 @@ export function sectionTitle(text: string): HTMLElement {
   return h("h2", { class: "section-title", text });
 }
 
-export function progressBar(fraction: number | null): HTMLElement {
-  const bar = h("div", { class: "bar" }, h("span", { class: "bar-fill" }));
+export function progressBar(fraction: number | null, label: string): HTMLElement {
+  const bar = h("div", { class: "bar", attrs: { role: "progressbar", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100 } }, h("span", { class: "bar-fill" }));
   setProgress(bar, fraction);
   return bar;
 }

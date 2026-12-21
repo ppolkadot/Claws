@@ -156,6 +156,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
+            commands::queue_view_snapshot,
             commands::app_ready,
             commands::quit_app,
             commands::probe_url,

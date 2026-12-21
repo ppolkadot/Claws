@@ -56,12 +56,14 @@ jobs:
       - name: Frontend build
         run: npm run build
 
-      # Process tests skip without this stand-in for yt-dlp.
+      # The backend suite requires this stand-in for yt-dlp.
       - name: Build the fixture tool
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml --features test-tools --bin claws-fixture-tool
 
       # Tests needing a real yt-dlp or FFmpeg skip here; the three live Spotify tests are opt-in.
       - name: Backend tests
+        env:
+          CLAWS_REQUIRE_FIXTURE_TOOL: "1"
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Clippy
@@ -69,3 +71,31 @@ jobs:
 
       - name: Whitespace check
         run: git diff --check
+
+      - name: Build release candidate installer
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        run: npm run tauri build -- --bundles nsis -- --locked
+
+      - name: Exercise installer in the disposable Windows runner
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $packageVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($appVersion -ne $packageVersion) { throw 'Release versions disagree.' }
+          $dir = 'src-tauri/target/release/bundle/nsis'
+          $asset = Join-Path $dir "Claws_${appVersion}_x64-setup.exe"
+          & scripts/release/test-installer.ps1 -Installer $asset -Version $appVersion
+          $sha = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $leaf = Split-Path -Leaf $asset
+          "$sha  $leaf" | Set-Content -LiteralPath "$asset.sha256" -Encoding ascii
+
+      - name: Upload verified installer and checksum
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: claws-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/Claws_*_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/Claws_*_x64-setup.exe.sha256
+          if-no-files-found: error

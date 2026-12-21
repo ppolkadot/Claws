@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::downloader::{Job, PendingCleanup, Running};
 use crate::history::HistoryItem;
@@ -69,7 +69,7 @@ pub struct AppState {
     /// Disk space running jobs may still need (see `disk_budget::Ledger`). Leaf lock; free
     /// space is read while it is held, so take it only on a blocking thread, through
     /// `disk_budget::lock` (which also works on a lock a panicking sample poisoned).
-    pub disk_ledger: Mutex<crate::disk_budget::Ledger>,
+    pub disk_ledger: Arc<Mutex<crate::disk_budget::Ledger>>,
     /// Free bytes on the volume holding a path; replaced in tests.
     pub free_space: FreeSpace,
     /// Source of `Job::revision`; only advanced with the jobs lock held.
@@ -113,7 +113,7 @@ impl AppState {
             pending_cleanup: Mutex::new(pending_cleanup),
             destinations: Mutex::new(HashSet::new()),
             queue_revision: AtomicU64::new(0),
-            disk_ledger: Mutex::new(crate::disk_budget::Ledger::default()),
+            disk_ledger: Arc::new(Mutex::new(crate::disk_budget::Ledger::default())),
             free_space: Box::new(crate::disk_budget::free_bytes),
             job_revision: AtomicU64::new(0),
             queue_writer,

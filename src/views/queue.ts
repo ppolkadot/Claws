@@ -117,7 +117,7 @@ function focusable(buttons: HTMLElement[], title: string | null): HTMLElement | 
 
 function buildRow(job: Job): RowRefs {
   const status = h("span", { class: "job-status" });
-  const bar = progressBar(0);
+  const bar = progressBar(0, `Download progress: ${job.title}`);
   const actions = h("div", { class: "job-actions" });
   // A held Enter repeats keydown, and every repeat would click whatever button has focus by then.
   actions.addEventListener("keydown", (event) => {
@@ -261,12 +261,16 @@ function paintRow(refs: RowRefs, job: Job, previous: Job | undefined) {
 }
 
 export const mountQueue: MountView = (container, ctx) => {
+  container.tabIndex = -1;
   const clearBtn = button({
     label: "Clear finished",
     variant: "secondary",
     size: "small",
-    onClick: () => void api.clearFinished().catch(fail),
+    onClick: () => {
+      if (store.finishedCount() > 0) void api.clearFinished().catch(fail);
+    },
   });
+  clearBtn.classList.add("queue-clear-finished");
   const bulk = (label: string, run: () => Promise<number>) =>
     button({ label, variant: "secondary", size: "small", onClick: () => void run().catch(fail) });
   const pauseAll = bulk("Pause all", api.pauseAll);
@@ -287,7 +291,42 @@ export const mountQueue: MountView = (container, ctx) => {
     h("p", { class: "empty-text", text: "Finished files go to your Library." }),
     button({ label: "Paste a link", variant: "primary", onClick: () => store.go("download") }),
   );
-  container.append(summaryLine, list, empty);
+
+  const syncStatus = h("div", { attrs: { role: "status" } });
+  const syncMessage = h("p", { class: "queue-save-warning glass" });
+  syncStatus.append(syncMessage);
+  const paintSyncStatus = () => {
+    syncMessage.hidden = !store.queueRefreshing;
+    syncMessage.textContent = store.queueRefreshing ? "Claws is refreshing the queue. Showing the last known state." : "";
+  };
+  const offSyncStatus = store.on("queueSync", paintSyncStatus);
+  paintSyncStatus();
+  const exportText = h("span");
+  const openExport = button({
+    label: "Open Workshop",
+    variant: "plain",
+    size: "small",
+    onClick: () => {
+      if (!store.workshop) return;
+      store.workshopRequested = true;
+      store.go("download");
+    },
+  });
+  const exportLine = h("p", { class: "queue-summary queue-export" }, exportText, openExport);
+  const paintExport = () => {
+    const phase = store.workshop?.state.phase;
+    const text = phase === "running" ? "Exporting a Wallpaper Engine item"
+      : phase === "saved" ? "Wallpaper Engine export saved"
+      : phase === "cancelled" ? "Wallpaper Engine export cancelled"
+      : phase === "failed" || phase === "unsupported" ? "Wallpaper Engine export didn’t finish"
+      : "";
+    if (!text && exportLine.contains(document.activeElement)) container.focus({ preventScroll: true });
+    if (exportText.textContent !== text) exportText.textContent = text;
+    exportLine.hidden = !text;
+  };
+  const offExport = store.on("workshop", paintExport);
+  paintExport();
+  container.append(syncStatus, exportLine, summaryLine, list, empty);
 
   let summaryTimer = 0;
   const paintSummary = () => {
@@ -295,11 +334,9 @@ export const mountQueue: MountView = (container, ctx) => {
     summaryTimer = 0;
     const s = summarize(store.jobs.values());
     const shown = [s.downloading + s.processing + s.queued > 0, s.paused > 0, s.failed > 0];
-    bulkButtons.forEach((btn, i) => {
-      // A button that goes away while it holds the keyboard hands it to the next one shown.
-      if (!shown[i] && document.activeElement === btn) (bulkButtons.find((_, j) => shown[j]) ?? clearBtn).focus({ preventScroll: true });
-      btn.hidden = !shown[i];
-    });
+    const lostFocus = bulkButtons.some((btn, i) => !shown[i] && document.activeElement === btn);
+    bulkButtons.forEach((btn, i) => { btn.hidden = !shown[i]; });
+    if (lostFocus) (bulkButtons.find((_, j) => shown[j]) ?? container).focus({ preventScroll: true });
     const parts = summaryParts(s, formatSpeed, formatEta);
     const text = parts.join("  ·  ");
     if (summaryLine.textContent !== text) summaryLine.textContent = text;
@@ -351,6 +388,10 @@ export const mountQueue: MountView = (container, ctx) => {
   // True while a large addition (or the rows already there when the page opens) is still
   // being built: none of its rows animate, including the last frame's few.
   let filling = true;
+  let appendFill: { jobs: Job[]; from: number } | null = null;
+  let snapshotRows: string[] = [];
+  let snapshotFrom = 0;
+  let snapshotFrame = 0;
   let frame = 0;
   let leaveTimer = 0;
   // Dev builds expose counters for scripts/dev/queue-bench.mjs.
@@ -364,7 +405,9 @@ export const mountQueue: MountView = (container, ctx) => {
   };
 
   const paintClear = () => {
-    clearBtn.disabled = store.finishedCount() === 0;
+    const unavailable = store.finishedCount() === 0;
+    clearBtn.setAttribute("aria-disabled", String(unavailable));
+    clearBtn.title = unavailable ? "No finished downloads" : "";
   };
 
   // Adding or removing jobs, at most once per frame. A large addition is built
@@ -374,6 +417,26 @@ export const mountQueue: MountView = (container, ctx) => {
     frame = 0;
     stats.structuralSyncs += 1;
     const jobs = store.jobList();
+    if (appendFill && appendFill.jobs === jobs) {
+      // Appending an uninterrupted tail cannot reorder siblings. Do not rescan all
+      // 10,000 rows on every chunk; any structural change invalidates this cursor.
+      const to = Math.min(appendFill.from + ROWS_PER_FRAME, jobs.length);
+      const fragment = document.createDocumentFragment();
+      for (; appendFill.from < to; appendFill.from++) {
+        const job = jobs[appendFill.from];
+        const refs = buildRow(job);
+        rows.set(job.id, refs);
+        refsOf.set(refs.el, refs);
+        paint(refs, job);
+        fragment.append(refs.el);
+      }
+      list.append(fragment);
+      filling = to < jobs.length;
+      if (filling) scheduleSync();
+      else appendFill = null;
+      return;
+    }
+    appendFill = null;
     const ids = new Set(jobs.map((j) => j.id));
     const gone = [...rows].filter(([id]) => !ids.has(id));
     // Focus inside a row that is going moves to the neighbouring row (the next, else the
@@ -423,6 +486,11 @@ export const mountQueue: MountView = (container, ctx) => {
     const children = [...list.children];
     const leavingRows = new Set(children.filter((el) => !placed.has(el)));
     for (const { key, before } of orderMoves<Element>(children, desired, leavingRows)) list.insertBefore(key, before);
+    const rendered = rows.size;
+    if (filling && collapsing.size === 0 && list.children.length === rendered
+      && jobs.slice(0, rendered).every((job, i) => rows.get(job.id)?.el === list.children.item(i))) {
+      appendFill = { jobs, from: rendered };
+    }
     // Rows collapsing out still occupy the list for a moment.
     const leaving = list.children.length - jobs.length;
     list.hidden = jobs.length === 0 && leaving <= 0;
@@ -449,6 +517,23 @@ export const mountQueue: MountView = (container, ctx) => {
     scheduleSummary();
   });
   const offJobs = store.on("jobs", scheduleSync);
+  const repaintSnapshotRows = () => {
+    snapshotFrame = 0;
+    const until = Math.min(snapshotFrom + ROWS_PER_FRAME, snapshotRows.length);
+    for (; snapshotFrom < until; snapshotFrom++) {
+      const id = snapshotRows[snapshotFrom];
+      const refs = rows.get(id);
+      const job = store.jobs.get(id);
+      if (refs && job && known.get(id) !== job) paint(refs, job);
+    }
+    if (snapshotFrom < snapshotRows.length) snapshotFrame = requestAnimationFrame(repaintSnapshotRows);
+    else snapshotRows = [];
+  };
+  const offSnapshot = store.on("queueSnapshot", () => {
+    snapshotRows = [...rows.keys()];
+    snapshotFrom = 0;
+    if (!snapshotFrame) snapshotFrame = requestAnimationFrame(repaintSnapshotRows);
+  });
   // The Library entry (with its kept files) can arrive after the job's completion.
   const offHistory = store.on("history", () => {
     for (const [id, refs] of rows) {
@@ -466,9 +551,13 @@ export const mountQueue: MountView = (container, ctx) => {
   return () => {
     offJob();
     offJobs();
+    offSnapshot();
     offHistory();
     offStatus();
+    offSyncStatus();
+    offExport();
     cancelAnimationFrame(frame);
+    cancelAnimationFrame(snapshotFrame);
     window.clearTimeout(leaveTimer);
     window.clearTimeout(summaryTimer);
     for (const refs of rows.values()) cancelMotion(refs.el, refs.status);

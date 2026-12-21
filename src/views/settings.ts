@@ -336,7 +336,7 @@ function buildSettings(container: HTMLElement): () => void {
     const progressFor = (tool: ToolName) => {
       const p = store.toolProgress[tool];
       const fraction = p && p.total > 0 ? p.received / p.total : null;
-      const bar = progressBar(fraction);
+      const bar = progressBar(fraction, `Installing ${tool}`);
       setProgress(bar, fraction);
       return bar;
     };

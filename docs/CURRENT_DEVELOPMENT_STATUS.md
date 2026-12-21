@@ -2,9 +2,11 @@
 
 ## Version and delivery
 
-**1.0.9f** is the Windows build on `main` and [GitHub Releases](https://github.com/ppolkadot/Claws/releases/tag/v1.0.9f). The npm, Cargo and Tauri version files stay `1.0.9`, which is also the version Windows reports. See the [1.0.9f build notes](releases/1.0.9f.md) for the installer, checksum and verification evidence.
+Source version: **1.0.10**. See the [release notes](releases/1.0.10.md) for the queue, disk-space and tool setup changes. The [GitHub Releases page](https://github.com/ppolkadot/Claws/releases/latest) is authoritative for the latest published Windows installer.
 
-The earlier [1.0.9 GitHub release](https://github.com/ppolkadot/Claws/releases/tag/v1.0.9) has its own [release notes](releases/1.0.9.md) and installer.
+The release branch runs a locked Windows build and tests, then installs, upgrades and rolls back in a disposable Windows runner. Its uploaded installer is the release artifact. Live Steam and media sources, physical accessibility, and wallpaper capture on different GPUs are separate from that check.
+
+## Historical release notes
 
 ## What 1.0.9f adds
 
@@ -27,7 +29,7 @@ Open items: see the study's list of what remains unverified (fullscreen games, a
 
 ## What 1.0.9a added
 
-- Wallpaper Engine Steam Workshop downloads via SteamCMD. Claws saves the project and its assets as a ZIP. The [user guide](../README.md#wallpaper-engine) covers setup and sign-in.
+- Wallpaper Engine Steam Workshop downloads via SteamCMD. Claws saves the project and its assets as a ZIP. The [user guide](USER_GUIDE.md#wallpaper-engine) covers setup and sign-in.
 - [UI cleanup](UNSLOP_UI_REVIEW.md) for copy, icons and spacing, plus a visible filename label and simpler Library hover behavior.
 
 ## What 1.0.9c adds

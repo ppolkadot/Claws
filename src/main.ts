@@ -8,7 +8,7 @@ import { ProgressBarStatus, getCurrentWindow } from "@tauri-apps/api/window";
 import type { WorkshopProgress } from "./workshop-session";
 import { api, onEvent, errorMessage, type Job, type JobEvent, type JobRemoved, type JobsAdded, type ToolProgress } from "./api";
 import { store } from "./store";
-import { StartupEvents, StatusTransitions } from "./queue-events";
+import { StartupEvents, StatusTransitions, type QueueSaveStatus } from "./queue-events";
 import { sameTaskbarState, taskbarState, withExport, type TaskbarState } from "./queue-summary";
 import { h } from "./ui/dom";
 import { toast } from "./ui/components";
@@ -40,13 +40,14 @@ async function start() {
 
   let notices: string[] = [];
   try {
-    // Recovery can finish while bootstrap is in flight. Subscribe first and replay
-    // its events after loading the snapshot so no completion/removal is lost.
+    // Queue inputs share the store's bounded staging gate, including command replies.
+    // History still holds its separate startup work until Bootstrap has loaded.
     const startup = new StartupEvents();
-    await onEvent<JobEvent<Job>>("job-update", (event) => startup.accept(() => store.updateJob(event)));
-    await onEvent<JobsAdded<Job>>("jobs-added", (batch) => startup.accept(() => store.addJobs(batch)));
-    await onEvent<JobRemoved>("job-removed", (event) => startup.accept(() => store.removeJob(event)));
+    await onEvent<JobEvent<Job>>("job-update", (event) => store.updateJob(event));
+    await onEvent<JobsAdded<Job>>("jobs-added", (batch) => store.addJobs(batch));
+    await onEvent<JobRemoved>("job-removed", (event) => store.removeJob(event));
     await onEvent<null>("history-changed", () => startup.accept(() => void store.refreshHistory()));
+    await onEvent<QueueSaveStatus>("queue-save-status", (status) => store.setQueueSaveStatus(status));
     notices = await store.load();
     startup.flush();
   } catch (error) {
@@ -161,6 +162,7 @@ async function start() {
 
   const transitions = new StatusTransitions();
   transitions.seed(store.jobList());
+  store.on("queueSnapshot", () => transitions.seed(store.jobList()));
   store.on("jobs", () => transitions.prune(store.jobList().map((job) => job.id)));
   store.on("job", (detail) => {
     const job = detail as Job;

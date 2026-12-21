@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const MIB: u64 = 1 << 20;
@@ -169,6 +169,7 @@ struct Reservation {
     peak: u64,
     /// What the work folder held when last sampled.
     on_disk: u64,
+    tracked_partial: Option<PathBuf>,
 }
 
 impl Reservation {
@@ -201,8 +202,25 @@ impl Ledger {
     /// there, if `free` (read under this lock) holds the rest after everyone else's.
     pub fn admit(&mut self, job: &str, volume: &str, peak: u64, on_disk: u64, free: u64) -> Result<(), Shortfall> {
         check(peak.saturating_sub(on_disk), free, self.reserved_by_others(job, volume))?;
-        self.jobs.insert(job.to_string(), Reservation { volume: volume.to_string(), peak, on_disk });
+        self.jobs.insert(job.to_string(), Reservation { volume: volume.to_string(), peak, on_disk, tracked_partial: None });
         Ok(())
+    }
+
+    pub fn track_partial(&mut self, job: &str, path: PathBuf) {
+        if let Some(reservation) = self.jobs.get_mut(job) {
+            reservation.tracked_partial = Some(path);
+        }
+    }
+
+    // Sample only owned Workshop partials on this volume. Do this before measuring free
+    // space: bytes written after the sample can only make the check more conservative.
+    fn sample_tracked_partials(&mut self, volume: &str) {
+        for reservation in self.jobs.values_mut().filter(|entry| entry.volume == volume) {
+            if let Some(path) = &reservation.tracked_partial {
+                reservation.on_disk = std::fs::symlink_metadata(path)
+                    .ok().filter(|meta| meta.is_file()).map_or(0, |meta| meta.len());
+            }
+        }
     }
 
     /// Bytes that reached the disk stop being reserved: free space now shows them.
@@ -267,6 +285,7 @@ pub fn admit_sampled(
     on_disk: u64,
 ) -> Admission {
     let mut ledger = lock(ledger);
+    ledger.sample_tracked_partials(volume);
     let Ok(free) = free_space(workspace) else { return Admission::Unreadable };
     match ledger.admit(job, volume, peak, on_disk, free) {
         Ok(()) => Admission::Admitted,
@@ -287,6 +306,9 @@ pub fn recheck_sampled(
 ) -> Option<Shortfall> {
     let mut ledger = lock(ledger);
     ledger.update(job, on_disk);
+    if let Some(volume) = ledger.jobs.get(job).map(|reservation| reservation.volume.clone()) {
+        ledger.sample_tracked_partials(&volume);
+    }
     let free = free_space(workspace).ok()?;
     ledger.recheck(job, free).err()
 }
@@ -319,6 +341,25 @@ pub fn free_bytes(_path: &Path) -> io::Result<u64> {
     Err(io::Error::other("free space is only checked on Windows"))
 }
 
+#[cfg(windows)]
+fn windows_volume_root_key(root: &str) -> String {
+    let root = root.replace('/', "\\").to_lowercase();
+    let mut key = if let Some(unc) = root.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else if let Some(dos) = root.strip_prefix(r"\\?\")
+        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
+    {
+        dos.to_string()
+    } else {
+        root
+    };
+    key.truncate(key.trim_end_matches('\\').len());
+    if key.len() == 2 && key.ends_with(':') {
+        key.push('\\');
+    }
+    key
+}
+
 /// A key naming the volume that holds `path` ("c:\", a mount point, or a share), so
 /// jobs on the same volume share one budget.
 #[cfg(windows)]
@@ -329,9 +370,9 @@ pub fn volume_key(path: &Path) -> String {
     match unsafe { GetVolumePathNameW(&HSTRING::from(path.as_os_str()), &mut buffer) } {
         Ok(()) => {
             let len = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
-            String::from_utf16_lossy(&buffer[..len]).to_lowercase()
+            windows_volume_root_key(&String::from_utf16_lossy(&buffer[..len]))
         }
-        Err(_) => path.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).unwrap_or_default(),
+        Err(_) => path.components().next().map(|c| windows_volume_root_key(&c.as_os_str().to_string_lossy())).unwrap_or_default(),
     }
 }
 
@@ -345,6 +386,36 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_and_extended_windows_paths_share_one_volume_key() {
+        let ordinary = std::env::temp_dir();
+        let extended = ordinary.canonicalize().unwrap();
+        assert_eq!(volume_key(&ordinary), volume_key(&extended));
+        assert_eq!(windows_volume_root_key(r"\\?\UNC\Server\Share\"), windows_volume_root_key(r"\\server\share"));
+        assert_eq!(windows_volume_root_key(r"\\?\C:\mounted\"), windows_volume_root_key(r"c:\mounted"));
+        assert_ne!(windows_volume_root_key(r"c:\"), windows_volume_root_key(r"c:\mounted\"));
+    }
+
+    #[test]
+    fn sampled_checks_do_not_charge_an_owned_export_partial_twice() {
+        let dir = crate::download_tests::temp_dir("sampled-workshop-partial");
+        let path = dir.join("export.partial");
+        std::fs::write(&path, vec![0; 4 * MIB as usize]).unwrap();
+        let ledger = Mutex::new(Ledger::default());
+        {
+            let mut l = lock(&ledger);
+            l.admit("export", "volume", 8 * MIB, 0, 2 * GIB).unwrap();
+            l.track_partial("export", path.clone());
+        }
+        let free = 2 * MIN_MARGIN + 10 * MIB;
+        assert_eq!(admit_sampled(&ledger, |_| Ok(free), "download", "volume", &dir, 4 * MIB, 0), Admission::Admitted);
+        assert!(recheck_sampled(&ledger, |_| Ok(free), "download", &dir, 0).is_none());
+        std::fs::remove_file(&path).unwrap();
+        assert!(recheck_sampled(&ledger, |_| Ok(free), "download", &dir, 0).is_some());
+        let _ = std::fs::remove_dir(dir);
+    }
 
     #[test]
     fn video_needs_a_second_copy_only_when_something_rewrites_it() {
@@ -475,9 +546,9 @@ mod tests {
     fn reservation_totals_saturate_instead_of_wrapping() {
         let mut ledger = Ledger::default();
         // A claim near the top of the range keeps every other job out; it never wraps small.
-        ledger.jobs.insert("a".into(), Reservation { volume: "d:\\".into(), peak: u64::MAX, on_disk: 0 });
+        ledger.jobs.insert("a".into(), Reservation { volume: "d:\\".into(), peak: u64::MAX, on_disk: 0, tracked_partial: None });
         assert_eq!(ledger.held("a"), Some(u64::MAX));
-        ledger.jobs.insert("b".into(), Reservation { volume: "d:\\".into(), peak: u64::MAX, on_disk: 0 });
+        ledger.jobs.insert("b".into(), Reservation { volume: "d:\\".into(), peak: u64::MAX, on_disk: 0, tracked_partial: None });
         assert_eq!(ledger.reserved_by_others("c", "d:\\"), u64::MAX);
         assert!(ledger.admit("c", "d:\\", GIB, 0, 100 * GIB).is_err(), "no capacity is left");
     }

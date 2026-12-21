@@ -17,17 +17,13 @@ use crate::state::AppState;
 
 // The folder build starts about 3x faster: the single-file exe unpacks itself on
 // every launch.
-const YTDLP_ZIP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip";
 const YTDLP_ZIP_NAME: &str = "yt-dlp_win.zip";
-const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const YTDLP_LATEST_API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-const FFMPEG_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
-const FFMPEG_SUMS_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/checksums.sha256";
 const FFMPEG_ZIP_NAME: &str = "ffmpeg-master-latest-win64-gpl.zip";
 // Deno's per-archive checksum file uses PowerShell's Get-FileHash layout; see `checksum_in`.
-const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
-const DENO_SUMS_URL: &str = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum";
 const DENO_ZIP_NAME: &str = "deno-x86_64-pc-windows-msvc.zip";
+const GITHUB_API: &str = "https://api.github.com";
+const GITHUB_ASSET: &str = "application/octet-stream";
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -207,10 +203,14 @@ pub async fn status(app: &AppHandle) -> ToolsStatus {
 /// again for the swap, which is the check that counts.
 fn reserve_engine(state: &AppState) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
     state.engine.try_write().map_err(|_| {
-        AppError::msg(
-            "yt-dlp is in use right now (a download, a link lookup or another update). \
-             Pause or finish the downloads, then try again.",
-        )
+        if state.workshop.lock().unwrap().active {
+            AppError::msg("The tools are in use and a Wallpaper Engine export is active. Finish or cancel the export, then try again.")
+        } else {
+            AppError::msg(
+                "yt-dlp is in use right now (a download, a link lookup or another update). \
+                 Pause or finish the downloads, then try again.",
+            )
+        }
     })
 }
 
@@ -295,34 +295,36 @@ const DENO_ZIP_MAX: u64 = 256 * 1024 * 1024;
 const CHECKSUM_MAX: u64 = 1024 * 1024;
 const RELEASE_JSON_MAX: u64 = 2 * 1024 * 1024;
 
+enum ReleaseSource<'a> {
+    GitHub { repo: &'a str, checksum: &'a str },
+    #[cfg(test)]
+    Fixture { archive: &'a str, sums: &'a str },
+}
+
 struct Release<'a> {
     tool: &'static str,
-    archive_url: &'a str,
-    sums_url: &'a str,
+    source: ReleaseSource<'a>,
     archive_name: &'a str,
     archive_max: u64,
 }
 
 const YTDLP_RELEASE: Release<'static> = Release {
     tool: "ytdlp",
-    archive_url: YTDLP_ZIP_URL,
-    sums_url: YTDLP_SUMS_URL,
+    source: ReleaseSource::GitHub { repo: "yt-dlp/yt-dlp", checksum: "SHA2-256SUMS" },
     archive_name: YTDLP_ZIP_NAME,
     archive_max: YTDLP_ZIP_MAX,
 };
 
 const FFMPEG_RELEASE: Release<'static> = Release {
     tool: "ffmpeg",
-    archive_url: FFMPEG_URL,
-    sums_url: FFMPEG_SUMS_URL,
+    source: ReleaseSource::GitHub { repo: "yt-dlp/FFmpeg-Builds", checksum: "checksums.sha256" },
     archive_name: FFMPEG_ZIP_NAME,
     archive_max: FFMPEG_ZIP_MAX,
 };
 
 const DENO_RELEASE: Release<'static> = Release {
     tool: "deno",
-    archive_url: DENO_URL,
-    sums_url: DENO_SUMS_URL,
+    source: ReleaseSource::GitHub { repo: "denoland/deno", checksum: "deno-x86_64-pc-windows-msvc.zip.sha256sum" },
     archive_name: DENO_ZIP_NAME,
     archive_max: DENO_ZIP_MAX,
 };
@@ -381,6 +383,12 @@ async fn open_response(client: &reqwest::Client, url: &str, accept: Option<&str>
         request = request.header("Accept", accept);
     }
     let response = within_idle(bounds.idle, request.send()).await?;
+    let rate_exhausted = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (response.status() == reqwest::StatusCode::FORBIDDEN
+            && response.headers().get("x-ratelimit-remaining").is_some_and(|value| value == "0"));
+    if url.starts_with(GITHUB_API) && rate_exhausted {
+        return Err(AppError::msg("GitHub is limiting tool downloads. Wait and try again; your existing tools are unchanged."));
+    }
     let response = response.error_for_status().map_err(net_error)?;
     if response.content_length().is_some_and(|declared| declared > bounds.max_bytes) {
         return Err(too_big(bounds.max_bytes));
@@ -394,11 +402,12 @@ async fn open_response(client: &reqwest::Client, url: &str, accept: Option<&str>
 async fn fetch_to_file(
     client: &reqwest::Client,
     url: &str,
+    accept: Option<&str>,
     dest: &Path,
     bounds: Bounds,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<String> {
-    let outcome = tokio::time::timeout(bounds.total, stream_to_file(client, url, dest, bounds, progress)).await;
+    let outcome = tokio::time::timeout(bounds.total, stream_to_file(client, url, accept, dest, bounds, progress)).await;
     match outcome {
         Ok(Ok(digest)) => Ok(digest),
         failed => {
@@ -417,11 +426,12 @@ async fn fetch_to_file(
 async fn stream_to_file(
     client: &reqwest::Client,
     url: &str,
+    accept: Option<&str>,
     dest: &Path,
     bounds: Bounds,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<String> {
-    let mut response = open_response(client, url, None, bounds).await?;
+    let mut response = open_response(client, url, accept, bounds).await?;
     let total = response.content_length().unwrap_or(0);
 
     if let Some(parent) = dest.parent() {
@@ -492,9 +502,9 @@ fn checksum_in(text: &str, file_name: &str) -> Option<String> {
     (field("Algorithm").as_deref() == Some("SHA256") && named == file_name).then(|| hash.to_ascii_lowercase())
 }
 
-async fn expected_checksum(client: &reqwest::Client, sums_url: &str, file_name: &str, timing: Timing) -> Result<String> {
+async fn expected_checksum(client: &reqwest::Client, sums_url: &str, accept: Option<&str>, file_name: &str, timing: Timing) -> Result<String> {
     let bounds = Bounds { idle: timing.idle, total: timing.text_total, max_bytes: CHECKSUM_MAX };
-    let bytes = fetch_capped(client, sums_url, None, bounds).await?;
+    let bytes = fetch_capped(client, sums_url, accept, bounds).await?;
     checksum_in(&String::from_utf8_lossy(&bytes), file_name)
         .ok_or_else(|| AppError::msg(format!("No published checksum for {file_name}.")))
 }
@@ -549,6 +559,34 @@ fn reserve_install(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>> 
         .map_err(|_| AppError::msg("A tool install is already running. Wait for it to finish, then try again."))
 }
 
+fn release_asset_ids(body: &[u8], archive: &str, checksum: &str) -> Result<(u64, u64)> {
+    let release: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| AppError::msg("GitHub returned unreadable release information. Try the install again."))?;
+    let assets = release["assets"].as_array()
+        .ok_or_else(|| AppError::msg("GitHub did not list the tool's release files. Try again later."))?;
+    let asset_id = |name: &str| {
+        let mut matches = assets.iter().filter(|asset| asset["name"] == name && asset["state"] == "uploaded");
+        let id = matches.next().and_then(|asset| asset["id"].as_u64()).filter(|&id| id != 0);
+        match (id, matches.next()) {
+            (Some(id), None) => Ok(id),
+            _ => Err(AppError::msg(format!("The tool release does not list exactly one uploaded {name}. Try again later."))),
+        }
+    };
+    let pair = (asset_id(archive)?, asset_id(checksum)?);
+    if pair.0 == pair.1 {
+        return Err(AppError::msg("GitHub listed duplicate IDs for the release files. Try again later."));
+    }
+    Ok(pair)
+}
+
+async fn github_release_assets(client: &reqwest::Client, api_root: &str, repo: &str, archive: &str, checksum: &str, timing: Timing) -> Result<(String, String)> {
+    let releases = format!("{api_root}/repos/{repo}/releases");
+    let bounds = Bounds { idle: timing.idle, total: timing.text_total, max_bytes: RELEASE_JSON_MAX };
+    let body = fetch_capped(client, &format!("{releases}/latest"), Some("application/vnd.github+json"), bounds).await?;
+    let (archive, checksum) = release_asset_ids(&body, archive, checksum)?;
+    Ok((format!("{releases}/assets/{archive}"), format!("{releases}/assets/{checksum}")))
+}
+
 /// Downloads the archive into `archive` and checks it against the published checksum.
 /// Touches nothing outside the attempt folder, so it needs no engine lock.
 async fn fetch_verified(
@@ -559,9 +597,18 @@ async fn fetch_verified(
     archive: &Path,
 ) -> Result<()> {
     let state = app.state::<AppState>();
-    let expected = expected_checksum(&state.http, release.sums_url, release.archive_name, timing).await?;
+    // One manifest supplies two immutable asset IDs, even when the latest tag rolls forward.
+    let (archive_url, sums_url, accept) = match release.source {
+        ReleaseSource::GitHub { repo, checksum } => {
+            let (archive, sums) = github_release_assets(&state.http, GITHUB_API, repo, release.archive_name, checksum, timing).await?;
+            (archive, sums, Some(GITHUB_ASSET))
+        }
+        #[cfg(test)]
+        ReleaseSource::Fixture { archive, sums } => (archive.to_string(), sums.to_string(), None),
+    };
+    let expected = expected_checksum(&state.http, &sums_url, accept, release.archive_name, timing).await?;
     let bounds = Bounds { idle: timing.idle, total: timing.artifact_total, max_bytes: release.archive_max };
-    let actual = fetch_to_file(&state.http, release.archive_url, archive, bounds, &mut |received, total| {
+    let actual = fetch_to_file(&state.http, &archive_url, accept, archive, bounds, &mut |received, total| {
         emit_progress(app, release.tool, received, total, "download")
     })
     .await?;
@@ -1379,7 +1426,7 @@ mod tests {
     }
 
     async fn fetch(url: &str, dest: &Path, bounds: Bounds) -> Result<String> {
-        fetch_to_file(&plain_client(), url, dest, bounds, &mut |_, _| {}).await
+        fetch_to_file(&plain_client(), url, None, dest, bounds, &mut |_, _| {}).await
     }
 
     fn sha_hex(bytes: &[u8]) -> String {
@@ -1550,7 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn tool_install_checksum_listing_is_capped() {
         let server = serve(vec![("/sums", Route::Unbounded(3 * MIB as usize))]);
-        let err = within(20, "checksum", expected_checksum(&plain_client(), &server.url("/sums"), "x.zip", quick()))
+        let err = within(20, "checksum", expected_checksum(&plain_client(), &server.url("/sums"), None, "x.zip", quick()))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("more data than allowed"), "{err}");
@@ -1598,13 +1645,13 @@ mod tests {
 
     async fn ytdlp_install(app: &TestApp, server: &Server, archive_max: u64) -> Result<()> {
         let (archive, sums) = (server.url("/archive"), server.url("/sums"));
-        let release = Release { tool: "ytdlp", archive_url: &archive, sums_url: &sums, archive_name: YTDLP_ZIP_NAME, archive_max };
+        let release = Release { tool: "ytdlp", source: ReleaseSource::Fixture { archive: &archive, sums: &sums }, archive_name: YTDLP_ZIP_NAME, archive_max };
         install_ytdlp_from(app.handle(), &release, quick()).await
     }
 
     async fn ffmpeg_install(app: &TestApp, server: &Server, archive_max: u64) -> Result<()> {
         let (archive, sums) = (server.url("/archive"), server.url("/sums"));
-        let release = Release { tool: "ffmpeg", archive_url: &archive, sums_url: &sums, archive_name: FFMPEG_ZIP_NAME, archive_max };
+        let release = Release { tool: "ffmpeg", source: ReleaseSource::Fixture { archive: &archive, sums: &sums }, archive_name: FFMPEG_ZIP_NAME, archive_max };
         install_ffmpeg_from(app.handle(), &release, quick()).await
     }
 
@@ -1649,6 +1696,23 @@ mod tests {
         let err = tauri::async_runtime::block_on(within(30, "install", ytdlp_install(&rig.app, &server, MIB))).unwrap_err();
         assert!(err.to_string().contains("more data than allowed"), "{err}");
         only_known_good(&rig);
+    }
+
+    #[test]
+    fn tool_release_pairs_assets_from_one_manifest_and_fails_closed() {
+        let first = br#"{"tag_name":"latest", "assets":[
+            {"id":11,"name":"a.zip","state":"uploaded"},
+            {"id":12,"name":"SHA256","state":"uploaded"}
+        ]}"#;
+        let rolled = br#"{"tag_name":"latest", "assets":[
+            {"id":21,"name":"a.zip","state":"uploaded"},
+            {"id":22,"name":"SHA256","state":"uploaded"}
+        ]}"#;
+        assert_eq!(release_asset_ids(first, "a.zip", "SHA256").unwrap(), (11,12));
+        assert_eq!(release_asset_ids(rolled, "a.zip", "SHA256").unwrap(), (21,22));
+        assert!(release_asset_ids(first, "a.zip", "missing").is_err());
+        assert!(release_asset_ids(first, "a.zip", "a.zip").is_err());
+        assert!(release_asset_ids(b"{}", "a.zip", "SHA256").is_err());
     }
 
     #[test]
@@ -1891,7 +1955,7 @@ mod tests {
 
     async fn deno_install(app: &TestApp, server: &Server, archive_max: u64) -> Result<()> {
         let (archive, sums) = (server.url("/archive"), server.url("/sums"));
-        let release = Release { tool: "deno", archive_url: &archive, sums_url: &sums, archive_name: DENO_ZIP_NAME, archive_max };
+        let release = Release { tool: "deno", source: ReleaseSource::Fixture { archive: &archive, sums: &sums }, archive_name: DENO_ZIP_NAME, archive_max };
         install_deno_from(app.handle(), &release, quick()).await
     }
 

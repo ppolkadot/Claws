@@ -699,7 +699,9 @@ export function installMock() {
         case "drag_download":
           throw new Error("Native file dragging requires the Windows app.");
         case "bootstrap":
-          return { settings, jobs, history, notices: [] };
+          return { settings, jobs: [...mockJobs.values()], queueWatermark: mockRevision, history, notices: [], queueSaveStatus: { sequence: 0, phase: "ready" } };
+        case "queue_view_snapshot":
+          return { schemaVersion: 1, watermark: mockRevision, jobs: [...mockJobs.values()] };
         case "workshop_item_details":
           return mockWorkshopDetails(String(payload.url));
         case "find_wallpaper_in_library": {

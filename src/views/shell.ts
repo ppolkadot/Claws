@@ -75,7 +75,7 @@ export function buildShell(root: HTMLElement, views: Record<Route, { title: stri
 
   const toolDot = h("span", { class: "tool-dot", attrs: { "aria-hidden": "true" } });
   const toolText = h("span", { class: "tool-text" });
-  const toolBar = progressBar(0);
+  const toolBar = progressBar(0, "Tool installation progress");
   const toolChip = h(
     "button",
     { class: "tool-chip", attrs: { type: "button", title: "Open Settings" }, on: { click: () => store.go("settings") } },
@@ -97,7 +97,36 @@ export function buildShell(root: HTMLElement, views: Record<Route, { title: stri
   const toolbar = h("header", { class: "toolbar", attrs: { "data-tauri-drag-region": true } }, toolbarTitle, actions);
   const largeTitle = h("h1", { class: "large-title" });
   const view = h("div", { class: "view" });
-  const page = h("div", { class: "page" }, largeTitle, view);
+  // Keep the live region mounted; updating it never replaces the focused control.
+  const saveStatus = h("div", { class: "queue-save-status", attrs: { role: "status", "aria-atomic": "true" } });
+  const saveMessage = h("p", { class: "queue-save-warning glass" });
+  const saveRecovery = h("span", { class: "visually-hidden" });
+  const queueIndicator = h("span", { class: "queue-nav-warning", attrs: { "aria-hidden": "true" } }, "!");
+  const queueNav = navButtons.get("queue")!;
+  queueNav.append(queueIndicator);
+  saveStatus.append(saveMessage, saveRecovery);
+  let priorPhase = store.queueSave.phase;
+  const paintSaveStatus = () => {
+    const phase = store.queueSave.phase;
+    const message = phase === "failed"
+      ? "Claws can’t save the download queue. Changes aren’t saved yet. Keep Claws open while it retries."
+      : phase === "recovering"
+        ? "Claws can save again. Newer queue changes are still waiting to be saved."
+        : "";
+    queueIndicator.hidden = !message;
+    if (message) queueNav.setAttribute("aria-label", phase === "failed" ? "Queue, changes not saved" : "Queue, saving pending changes");
+    else queueNav.removeAttribute("aria-label");
+    saveMessage.dataset.phase = phase;
+    // Expose the node before setting its message so assistive technology can observe it.
+    saveMessage.hidden = !message;
+    if (saveMessage.textContent !== message) saveMessage.textContent = message;
+    if (message && saveRecovery.textContent) saveRecovery.textContent = "";
+    if (!message && priorPhase !== "ready") saveRecovery.textContent = "Queue changes saved.";
+    priorPhase = phase;
+  };
+  store.on("queueSave", paintSaveStatus);
+  paintSaveStatus();
+  const page = h("div", { class: "page" }, largeTitle, saveStatus, view);
   const scroller = h("div", { class: "scroll" }, page);
   const content = h("main", { class: "content" }, toolbar, scroller);
 

@@ -66,7 +66,7 @@ export function segmented<T extends string>(
         },
         on: {
           click: () => {
-            if (segment.disabled) return;
+            if (!canChoose(index)) return;
             select(segment.value);
             onChange(segment.value);
           },
@@ -87,6 +87,9 @@ export function segmented<T extends string>(
     ...buttons,
   );
 
+  function canChoose(index: number) {
+    return !segments[index].disabled && buttons[index].getAttribute("aria-disabled") !== "true";
+  }
   function select(next: T) {
     const index = Math.max(0, segments.findIndex((s) => s.value === next));
     el.style.setProperty("--i", String(index));
@@ -103,7 +106,7 @@ export function segmented<T extends string>(
     const current = buttons.findIndex((b) => b.getAttribute("aria-checked") === "true");
     for (let i = 1; i < buttons.length; i++) {
       const next = (current + step * i + buttons.length * i) % buttons.length;
-      if (segments[next].disabled) continue;
+      if (!canChoose(next)) continue;
       buttons[next].focus();
       buttons[next].click();
       return;
@@ -365,7 +368,7 @@ export interface SheetAction {
  */
 export function confirmSheet(title: string, message: string, actions: SheetAction[]): Promise<string | null> {
   return new Promise((resolve) => {
-    const dialog = h("dialog", { class: "sheet", attrs: { "aria-labelledby": "sheet-title" } });
+    const dialog = h("dialog", { class: "sheet", attrs: { "aria-labelledby": "sheet-title", "aria-describedby": "sheet-message" } });
     let result: string | null = null;
     let closing = false;
     let settled = false;
@@ -393,7 +396,7 @@ export function confirmSheet(title: string, message: string, actions: SheetActio
       "div",
       { class: "sheet-body" },
       h("h2", { class: "sheet-title", text: title, attrs: { id: "sheet-title" } }),
-      h("p", { class: "sheet-message", text: message }),
+      h("p", { class: "sheet-message", text: message, attrs: { id: "sheet-message" } }),
       h("div", { class: "sheet-actions" }, ...controls),
     );
     dialog.appendChild(body);

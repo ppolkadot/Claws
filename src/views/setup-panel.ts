@@ -49,7 +49,7 @@ export function mountSetupPanel(slot: HTMLElement): () => void {
       const state = stepState(toolReady(store.tools, step.tool), busy, queued.has(step.tool), error);
       const progress = store.toolProgress[step.tool];
       const fraction = progress && progress.total > 0 ? progress.received / progress.total : null;
-      const bar = progressBar(fraction);
+      const bar = progressBar(fraction, `Installing ${step.tool}`);
       setProgress(bar, fraction);
       return h(
         "li",

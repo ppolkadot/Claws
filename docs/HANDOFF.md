@@ -1,10 +1,10 @@
 # Developer handoff
 
-Start with [current status](CURRENT_DEVELOPMENT_STATUS.md) and the [1.0.9f build notes](releases/1.0.9f.md). The handoff describes how to work on Claws; release chronology is recorded in `releases/` and git history.
+Start with [current status](CURRENT_DEVELOPMENT_STATUS.md) and the [1.0.10 release notes](releases/1.0.10.md). The handoff describes how to work on Claws; release chronology is recorded in `releases/` and git history.
 
 ## Architecture and scope
 
-Claws is a Windows Tauri 2 desktop app with plain TypeScript/CSS. Rust invokes yt-dlp and FFmpeg with argument arrays, never a shell. The user guide is [README](../README.md); product and visual constraints are in [PRODUCT](../PRODUCT.md) and [DESIGN](../DESIGN.md).
+Claws is a Windows Tauri 2 desktop app with plain TypeScript/CSS. Rust invokes yt-dlp and FFmpeg with argument arrays, never a shell. See the [user guide](USER_GUIDE.md); product and visual constraints are in [PRODUCT](../PRODUCT.md) and [DESIGN](../DESIGN.md).
 
 | Responsibility | Owning modules |
 | --- | --- |

@@ -692,6 +692,35 @@
   color: var(--text-2);
   font-size: 12.5px;
 }
+.queue-save-status {
+  position: sticky;
+  top: calc(var(--toolbar-h) + 8px);
+  z-index: 5;
+}
+.queue-save-warning {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-inline-start: 3px solid var(--accent-text);
+  border-radius: var(--r-md);
+  color: var(--text);
+  font-size: 13px;
+}
+.queue-save-warning[data-phase="failed"] {
+  border-inline-start-color: var(--red-text);
+}
+.queue-nav-warning {
+  color: var(--red-text);
+  font-weight: 700;
+}
+.queue-save-warning[hidden] {
+  display: none;
+}
+.queue-clear-finished[aria-disabled="true"] {
+  pointer-events: auto;
+}
+.queue-export .btn {
+  margin-inline-start: 6px;
+}
 .queue-summary {
   margin: 0 6px 10px;
   color: var(--text-2);

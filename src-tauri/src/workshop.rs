@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -62,6 +62,7 @@ pub struct Run {
     /// The process id while FFmpeg runs.
     pub pid: Option<u32>,
     pub partial: Option<PathBuf>,
+    space: Option<ExportDiskClaim>,
     /// The Wallpaper Engine window a recording has open (its program and title), so a shutdown
     /// can close it.
     pub window: Option<(PathBuf, String)>,
@@ -130,11 +131,43 @@ fn preview_url(value: &serde_json::Value) -> Option<String> {
     (url.scheme() == "https" && valve).then(|| url.to_string())
 }
 
-fn parse_details(body: &[u8], id: u64) -> Result<WorkshopLookup> {
-    let value: serde_json::Value = serde_json::from_slice(body)?;
-    let Some(item) = value["response"]["publishedfiledetails"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| number(&item["publishedfileid"]) == Some(id)))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LookupError {
+    Unreachable,
+    Timeout,
+    Http(reqwest::StatusCode),
+    TooLarge,
+    Malformed,
+}
+
+impl From<reqwest::Error> for LookupError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if let Some(status) = error.status() {
+            Self::Http(status)
+        } else {
+            Self::Unreachable
+        }
+    }
+}
+
+impl From<LookupError> for AppError {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::Unreachable => AppError::msg(STEAM_UNREACHABLE),
+            LookupError::Timeout => AppError::msg("Steam took too long to answer. Try again in a moment."),
+            LookupError::Http(status) => AppError::msg(format!("Steam could not check this Workshop item ({status}). Try again in a moment.")),
+            LookupError::TooLarge => AppError::msg("Steam returned too much item information. Try again, or open this item in Steam."),
+            LookupError::Malformed => AppError::msg("Steam returned item information Claws couldn't read. Try again, or open this item in Steam."),
+        }
+    }
+}
+
+fn parse_details(body: &[u8], id: u64) -> std::result::Result<WorkshopLookup, LookupError> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| LookupError::Malformed)?;
+    let items = value["response"]["publishedfiledetails"].as_array().ok_or(LookupError::Malformed)?;
+    let Some(item) = items.iter().find(|item| number(&item["publishedfileid"]) == Some(id))
     else {
         return Ok(WorkshopLookup::NotFound);
     };
@@ -187,7 +220,15 @@ fn parse_children(body: &[u8], id: u64) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn post(client: &reqwest::Client, url: &str, body: String) -> Result<Vec<u8>> {
+fn append_lookup_chunk(out: &mut Vec<u8>, chunk: &[u8]) -> std::result::Result<(), LookupError> {
+    if chunk.len() > MAX_DETAILS.saturating_sub(out.len()) {
+        return Err(LookupError::TooLarge);
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn post(client: &reqwest::Client, url: &str, body: String) -> std::result::Result<Vec<u8>, LookupError> {
     let mut response = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -197,15 +238,12 @@ async fn post(client: &reqwest::Client, url: &str, body: String) -> Result<Vec<u
         .error_for_status()?;
     let mut out = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > MAX_DETAILS - out.len() {
-            return Err(AppError::msg("Steam returned too much item information."));
-        }
-        out.extend_from_slice(&chunk);
+        append_lookup_chunk(&mut out, &chunk)?;
     }
     Ok(out)
 }
 
-async fn lookup(client: &reqwest::Client, id: u64) -> Result<WorkshopLookup> {
+async fn lookup(client: &reqwest::Client, id: u64) -> std::result::Result<WorkshopLookup, LookupError> {
     let details = post(client, STEAM_DETAILS, format!("itemcount=1&publishedfileids%5B0%5D={id}")).await?;
     let mut found = parse_details(&details, id)?;
     if matches!(found, WorkshopLookup::Wallpaper { .. } | WorkshopLookup::Collection { .. }) {
@@ -234,7 +272,7 @@ fn not_a_wallpaper(found: &WorkshopLookup) -> AppError {
 #[tauri::command]
 pub async fn workshop_item_details(state: State<'_, AppState>, url: String) -> Result<WorkshopLookup> {
     let id = item_id(&url)?;
-    lookup(&state.steam_http, id).await.map_err(|_| AppError::msg(STEAM_UNREACHABLE))
+    lookup(&state.steam_http, id).await.map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -346,7 +384,17 @@ pub enum WallpaperOutcome {
 }
 
 /// Marks the one export as running until dropped.
-struct RunGuard<'a>(&'a AppState);
+struct RunGuard<'a>(&'a AppState, bool);
+
+struct StartingRun<'a>(Option<&'a AppState>);
+
+impl Drop for StartingRun<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0 {
+            state.workshop.lock().unwrap().active = false;
+        }
+    }
+}
 
 const STALE_WINDOW: &str = "The previous recording window is still open. Close Wallpaper Engine's pop-out window and try again.";
 
@@ -356,17 +404,30 @@ impl<'a> RunGuard<'a> {
     }
 
     async fn begin_with(state: &'a AppState, close: impl FnOnce(&Path, &str) -> bool + Send + 'static) -> Result<Self> {
-        let stale = {
-            let run = state.workshop.lock().unwrap();
+        Self::begin_with_cleanup(state, close, remove_owned_partial).await
+    }
+
+    async fn begin_with_cleanup(
+        state: &'a AppState,
+        close: impl FnOnce(&Path, &str) -> bool + Send + 'static,
+        remove: impl FnOnce(&Path) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        let (stale, partial) = {
+            let mut run = state.workshop.lock().unwrap();
             if run.active {
                 return Err(AppError::msg(RUNNING));
             }
             if state.shutting_down.load(Ordering::SeqCst) {
                 return Err(AppError::msg("Claws is closing."));
             }
-            run.window.clone()
+            run.active = true;
+            run.cancelled = false;
+            (run.window.clone(), run.partial.clone())
         };
-        let closed_stale = if let Some((engine, title)) = stale {
+        // Own the export slot before releasing the lock. Slow filesystem or window cleanup
+        // cannot block cancellation or allow a second export to race the same partial.
+        let mut claim = StartingRun(Some(state));
+        if let Some((engine, title)) = stale {
             let (check_engine, check_title) = (engine.clone(), title.clone());
             let closed = tauri::async_runtime::spawn_blocking(move || close(&check_engine, &check_title))
                 .await
@@ -374,33 +435,53 @@ impl<'a> RunGuard<'a> {
             if !closed {
                 return Err(AppError::msg(STALE_WINDOW));
             }
-            Some((engine, title))
-        } else {
-            None
-        };
-        let mut run = state.workshop.lock().unwrap();
-        if run.active {
-            return Err(AppError::msg(RUNNING));
-        }
-        if let Some((engine, title)) = closed_stale {
+            let mut run = state.workshop.lock().unwrap();
             if run.window.as_ref().is_some_and(|entry| entry.0 == engine && entry.1 == title) {
                 run.window = None;
             }
         }
+        if let Some(path) = partial {
+            let checked = path.clone();
+            if !tauri::async_runtime::spawn_blocking(move || remove(&checked)).await? {
+                return Err(AppError::msg("Claws couldn't remove the previous unfinished wallpaper file. Close any app using it and try again."));
+            }
+            let mut run = state.workshop.lock().unwrap();
+            if run.partial.as_ref() == Some(&path) {
+                run.partial = None;
+            }
+        }
+        let mut run = state.workshop.lock().unwrap();
         if run.window.is_some() {
             return Err(AppError::msg(STALE_WINDOW));
         }
-        if let Some(partial) = &run.partial {
-            if !remove_owned_partial(partial) {
-                return Err(AppError::msg("Claws couldn't remove the previous unfinished wallpaper file. Close any app using it and try again."));
+        if state.shutting_down.load(Ordering::SeqCst) || run.cancelled {
+            return Err(AppError::msg("The wallpaper export was stopped before it started."));
+        }
+        *run = Run { active: true, ..Run::default() };
+        claim.0 = None;
+        Ok(Self(state, true))
+    }
+
+    async fn finish(mut self) {
+        let (partial, claim) = {
+            let mut run = self.0.workshop.lock().unwrap();
+            (run.partial.clone(), run.space.take())
+        };
+        // Complete normal cleanup and return capacity before another export may start.
+        let cleaned = tauri::async_runtime::spawn_blocking(move || {
+            let remaining = partial.filter(|path| !remove_owned_partial(path));
+            if let Some(claim) = claim {
+                claim.release_blocking();
             }
-            run.partial = None;
+            remaining
+        }).await;
+        if let Ok(partial) = cleaned {
+            let mut run = self.0.workshop.lock().unwrap();
+            let window = run.window.take();
+            *run = Run { window, partial, ..Run::default() };
+            self.1 = false;
         }
-        if state.shutting_down.load(Ordering::SeqCst) {
-            return Err(AppError::msg("Claws is closing."));
-        }
-        *run = Run { active: true, cancelled: false, pid: None, partial: None, window: None };
-        Ok(Self(state))
+        // Drop also handles a cancelled command or a failed cleanup task.
     }
 
     #[allow(dead_code)] // Phase 3's tracker reads it
@@ -411,11 +492,21 @@ impl<'a> RunGuard<'a> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        let partial = self.0.workshop.lock().unwrap().partial.take();
+        if !self.1 {
+            return;
+        }
+        let (partial, claim) = {
+            let mut run = self.0.workshop.lock().unwrap();
+            (run.partial.take(), run.space.take())
+        };
         let partial = partial.filter(|path| !remove_owned_partial(path));
-        let mut run = self.0.workshop.lock().unwrap();
-        let window = run.window.take();
-        *run = Run { window, partial, ..Run::default() };
+        {
+            let mut run = self.0.workshop.lock().unwrap();
+            let window = run.window.take();
+            *run = Run { window, partial, ..Run::default() };
+        }
+        // Keep the claim until the export worker and its partial cleanup are done.
+        drop(claim);
     }
 }
 
@@ -538,7 +629,7 @@ pub async fn download_wallpaper(
     let run = RunGuard::begin(&state).await?;
     let tracker = new_tracker(&app, &url);
     let outcome = export(&app, &state, &tracker, id, format, &options).await;
-    drop(run);
+    run.finish().await;
     let outcome = outcome?;
     if let WallpaperOutcome::Saved { path, .. } = &outcome {
         let mut saved = state.wallpaper_results.lock().unwrap();
@@ -599,7 +690,7 @@ fn safe_export_destination(destination: &Path) -> bool {
 
 /// One export, from the lookup to the published file.
 async fn export(app: &AppHandle, state: &AppState, tracker: &Tracker, id: u64, format: ExportFormat, options: &ExportOptions) -> Result<WallpaperOutcome> {
-    let found = lookup(&state.steam_http, id).await.map_err(|_| AppError::msg(STEAM_UNREACHABLE))?;
+    let found = lookup(&state.steam_http, id).await?;
     let WorkshopLookup::Wallpaper { item } = found else { return Err(not_a_wallpaper(&found)) };
 
     let output = PathBuf::from(state.settings.lock().unwrap().output_dir.clone());
@@ -685,11 +776,11 @@ const SPACE_ROOM_PERCENT: u64 = 120;
 async fn zip_project(app: &AppHandle, state: &AppState, tracker: &Tracker, project: &Path, output: &Path, id: u64, title: &str) -> Result<SaveResult> {
     let measured = project.to_path_buf();
     let needed = tauri::async_runtime::spawn_blocking(move || disk_budget::bytes_in(&measured)).await.unwrap_or(0);
-    if let Some(message) = space_shortfall(state, output, needed / 100 * SPACE_ROOM_PERCENT, "the download folder's drive") {
-        return Ok(SaveResult::Failed { message, detail: None });
+    let partial = output.join(format!("{PARTIAL_PREFIX}{}{PARTIAL_SUFFIX}", uuid::Uuid::new_v4()));
+    if let Some(outcome) = reserve_export_space(app, output, &partial, needed).await? {
+        return Ok(outcome);
     }
     tracker.stage(Stage::Zipping, Some((0.0, needed as f64, Unit::Bytes)));
-    let partial = output.join(format!("{PARTIAL_PREFIX}{}{PARTIAL_SUFFIX}", uuid::Uuid::new_v4()));
     if !register_partial(state, &partial) { return Ok(SaveResult::Cancelled); }
     let (export_project, export_output, title) = (project.to_path_buf(), output.to_path_buf(), title.to_string());
     let cancel_app = app.clone();
@@ -1027,8 +1118,9 @@ async fn record_media(
     let length = options.length_seconds.unwrap_or(workshop_record::DEFAULT_LENGTH).clamp(1, workshop_record::MAX_LENGTH);
     let pre_roll = workshop_record::pre_roll_seconds(scene.as_ref().map_or(0, |scene| scene.package_bytes));
     let needed = if picture { workshop_record::expected_picture_bytes(size.width, size.height) } else { workshop_record::expected_video_bytes((size.width, size.height), fps, length) };
-    if let Some(message) = space_shortfall(state, output, needed / 100 * SPACE_ROOM_PERCENT, "the download folder's drive") {
-        return Ok(SaveResult::Failed { message, detail: None });
+    let partial = output.join(format!("{PARTIAL_PREFIX}{}{PARTIAL_SUFFIX}", uuid::Uuid::new_v4()));
+    if let Some(outcome) = reserve_export_space(app, output, &partial, needed).await? {
+        return Ok(outcome);
     }
 
     let capture = workshop_record::Capture {
@@ -1037,7 +1129,6 @@ async fn record_media(
         fps,
         kind: if picture { workshop_record::CaptureKind::Picture } else { workshop_record::CaptureKind::Video { length, encoder: chosen } },
     };
-    let partial = output.join(format!("{PARTIAL_PREFIX}{}{PARTIAL_SUFFIX}", uuid::Uuid::new_v4()));
     if !register_partial(state, &partial) { return Ok(SaveResult::Cancelled); }
     let low_space = || low_on_space(state, output);
     let announce = |window: Option<&str>| {
@@ -1192,8 +1283,8 @@ async fn convert_media(
 
     if format == MediaFormat::Mp4 && probe.as_ref().is_some_and(|probe| probe.can_copy(&video.path)) {
         // The original is already the right kind of file: copy it, byte for byte.
-        if let Some(message) = space_shortfall(state, output, video.bytes / 100 * SPACE_ROOM_PERCENT, "the download folder's drive") {
-            return Ok(SaveResult::Failed { message, detail: None });
+        if let Some(outcome) = reserve_export_space(app, output, &partial, video.bytes).await? {
+            return Ok(outcome);
         }
         tracker.stage(Stage::Copying, Some((0.0, video.bytes as f64, Unit::Bytes)));
         let (source, target) = (video.path.clone(), partial.clone());
@@ -1231,8 +1322,8 @@ async fn convert_media(
     if format == MediaFormat::Gif {
         needed = needed.min(1024 * 1024 * 1024);
     }
-    if let Some(message) = space_shortfall(state, output, needed / 100 * SPACE_ROOM_PERCENT, "the download folder's drive") {
-        return Ok(SaveResult::Failed { message, detail: None });
+    if let Some(outcome) = reserve_export_space(app, output, &partial, needed).await? {
+        return Ok(outcome);
     }
 
     let (width, height, fps) = probe.as_ref().map_or((1920, 1080, 30), |probe| (probe.width, probe.height, probe.fps.round().clamp(1.0, 240.0) as u32));
@@ -1360,14 +1451,88 @@ fn publish_media(partial: &Path, output: &Path, id: u64, title: &str, extension:
     result
 }
 
-fn space_shortfall(state: &AppState, folder: &Path, bytes: u64, place: &str) -> Option<String> {
-    let free = (state.free_space)(folder).ok()?;
-    disk_budget::check(bytes, free, 0).err().map(|short| {
-        format!(
-            "There isn't enough free space on {place}. It needs {} more. Free up space, then try again.",
-            format_bytes(short.required.saturating_sub(short.available))
-        )
-    })
+struct ExportDiskClaim {
+    ledger: Arc<Mutex<disk_budget::Ledger>>,
+    key: String,
+}
+
+impl ExportDiskClaim {
+    fn release_blocking(mut self) {
+        disk_budget::lock(&self.ledger).release(&self.key);
+        self.key.clear();
+    }
+}
+
+impl Drop for ExportDiskClaim {
+    fn drop(&mut self) {
+        if self.key.is_empty() {
+            return;
+        }
+        let ledger = self.ledger.clone();
+        let key = self.key.clone();
+        // Free-space sampling may hold this lock on a slow drive; never wait on the
+        // async thread (or hold the Workshop lock) to release a claim.
+        tauri::async_runtime::spawn_blocking(move || disk_budget::lock(&ledger).release(&key));
+    }
+}
+
+fn claim_export_space(
+    ledger: Arc<Mutex<disk_budget::Ledger>>,
+    sample: impl Fn(&Path) -> io::Result<u64>,
+    folder: &Path,
+    volume: &str,
+    partial: &Path,
+    estimated: u64,
+) -> std::result::Result<Option<ExportDiskClaim>, disk_budget::Shortfall> {
+    let key = format!("workshop-{}", uuid::Uuid::new_v4());
+    let peak = (estimated / 100).saturating_mul(SPACE_ROOM_PERCENT);
+    match disk_budget::admit_sampled(&ledger, sample, &key, volume, folder, peak, 0) {
+        disk_budget::Admission::Admitted => {
+            disk_budget::lock(&ledger).track_partial(&key, partial.to_path_buf());
+            Ok(Some(ExportDiskClaim { ledger, key }))
+        }
+        disk_budget::Admission::Unreadable => Ok(None),
+        disk_budget::Admission::Refused(short) => Err(short),
+    }
+}
+
+/// For a measurable volume, both new downloads and new Workshop exports see the other's
+/// reservation. The ledger deducts bytes in our owned partial before its next free-space sample.
+async fn reserve_export_space(app: &AppHandle, folder: &Path, partial: &Path, bytes: u64) -> Result<Option<SaveResult>> {
+    use tauri::Manager;
+    let probe_app = app.clone();
+    let folder = folder.to_path_buf();
+    let partial = partial.to_path_buf();
+    let claim = tauri::async_runtime::spawn_blocking(move || {
+        let state = probe_app.state::<AppState>();
+        let volume = disk_budget::volume_key(&folder);
+        claim_export_space(state.disk_ledger.clone(), |path| (state.free_space)(path), &folder, &volume, &partial, bytes)
+    }).await?;
+    let state = app.state::<AppState>();
+    let mut current = state.workshop.lock().unwrap();
+    if !current.active || current.space.is_some() {
+        return Err(AppError::msg("The wallpaper export's space reservation is no longer valid."));
+    }
+    if current.cancelled || state.shutting_down.load(Ordering::SeqCst) {
+        if let Ok(claim) = claim {
+            // Let normal terminal cleanup release a successful sample before retry.
+            current.space = claim;
+        }
+        return Ok(Some(SaveResult::Cancelled));
+    }
+    match claim {
+        Ok(claim) => {
+            current.space = claim;
+            Ok(None)
+        }
+        Err(short) => Ok(Some(SaveResult::Failed {
+            message: format!(
+                "There isn't enough space on the download drive. Free up {} or wait for other downloads, then try again.",
+                format_bytes(short.required.saturating_sub(short.available))
+            ),
+            detail: None,
+        })),
+    }
 }
 
 /// FFmpeg's error text without the user's home folder, which it prints in paths.
@@ -1640,6 +1805,47 @@ mod tests {
     }
 
     #[test]
+    fn workshop_lookup_errors_are_distinct_and_bounded() {
+        assert!(matches!(parse_details(b"<html/>", 1), Err(LookupError::Malformed)));
+        assert!(matches!(parse_details(b"{}", 1), Err(LookupError::Malformed)));
+        assert!(matches!(parse_details(br#"{"response":{"publishedfiledetails":[]}}"#, 1), Ok(WorkshopLookup::NotFound)));
+        let mut body = vec![0; MAX_DETAILS - 1];
+        append_lookup_chunk(&mut body, &[0]).unwrap();
+        assert_eq!(append_lookup_chunk(&mut body, &[0]), Err(LookupError::TooLarge));
+        assert_eq!(body.len(), MAX_DETAILS);
+        assert!(AppError::from(LookupError::Timeout).to_string().contains("too long"));
+        assert_ne!(AppError::from(LookupError::Malformed).to_string(), AppError::from(LookupError::Unreachable).to_string());
+    }
+
+    #[tokio::test]
+    async fn workshop_and_downloads_reserve_in_both_orders_without_cross_volume_or_stale_release() {
+        let ledger = Arc::new(Mutex::new(disk_budget::Ledger::default()));
+        let gib = 1024 * 1024 * 1024;
+        let free = 2 * gib + gib / 2;
+        let folder = Path::new(".");
+        let partial = Path::new("nonexistent-test-export.partial");
+        disk_budget::lock(&ledger).admit("job-1", "d:", gib, 0, free).unwrap();
+        assert!(claim_export_space(ledger.clone(), |_| Ok(free), folder, "d:", partial, gib).is_err());
+        let other = claim_export_space(ledger.clone(), |_| Ok(free), folder, "e:", partial, gib).unwrap().unwrap();
+        disk_budget::lock(&ledger).release("job-1");
+        let first = claim_export_space(ledger.clone(), |_| Ok(free), folder, "d:", partial, gib).unwrap().unwrap();
+        let key = first.key.clone();
+        assert!(disk_budget::lock(&ledger).admit("job-2", "d:", gib, 0, free).is_err());
+        let next = claim_export_space(ledger.clone(), |_| Ok(8 * gib), folder, "d:", partial, gib).unwrap().unwrap();
+        assert_ne!(first.key, next.key);
+        drop(first);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while disk_budget::lock(&ledger).held(&key).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(disk_budget::lock(&ledger).held(&next.key).is_some());
+        assert!(disk_budget::lock(&ledger).held(&other.key).is_some());
+        assert!(disk_budget::lock(&ledger).admit("job-3", "d:", gib, 0, free).is_err());
+    }
+
+    #[test]
     fn reads_children_and_required_items() {
         let body = br#"{"response":{"collectiondetails":[{"publishedfileid":"321","result":1,
             "children":[{"publishedfileid":"1","filetype":0},{"publishedfileid":"2","filetype":0}]}]}}"#;
@@ -1809,6 +2015,79 @@ mod tests {
         assert!(state.workshop.lock().unwrap().active);
         assert!(state.workshop.lock().unwrap().window.is_none());
         drop(guard);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_a_disk_sample_releases_space_before_workshop_can_restart() {
+        use tauri::Manager;
+        let dir = crate::download_tests::temp_dir("export-claim-cancel");
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let writer = crate::downloader::start_queue_writer(app.handle());
+        let (entered, sample_started) = tokio::sync::oneshot::channel();
+        let (resume, sample_go) = std::sync::mpsc::channel();
+        let entered = Mutex::new(Some(entered));
+        let sample_go = Mutex::new(sample_go);
+        let mut state = AppState::new(dir.clone(), Default::default(), Vec::new(), Vec::new(), writer, false);
+        state.free_space = Box::new(move |_| {
+            entered.lock().unwrap().take().unwrap().send(()).unwrap();
+            sample_go.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(4 * 1024 * 1024 * 1024)
+        });
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let run = RunGuard::begin(&state).await.unwrap();
+        let partial = dir.join("cancelled-workshop.partial");
+        let reserve = reserve_export_space(app.handle(), &dir, &partial, 1024 * 1024 * 1024);
+        let cancel = async {
+            sample_started.await.unwrap();
+            state.workshop.try_lock().expect("sampling must not hold the run mutex").cancelled = true;
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(reserve, cancel);
+        assert!(matches!(result.unwrap(), Some(SaveResult::Cancelled)));
+        let key = state.workshop.lock().unwrap().space.as_ref().unwrap().key.clone();
+        assert!(disk_budget::lock(&state.disk_ledger).held(&key).is_some());
+        run.finish().await;
+        assert!(!state.workshop.lock().unwrap().active);
+        assert!(disk_budget::lock(&state.disk_ledger).held(&key).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn previous_partial_cleanup_keeps_one_owner_without_holding_the_run_lock() {
+        use tauri::Manager;
+        let dir = crate::download_tests::temp_dir("export-cleanup-lease");
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let writer = crate::downloader::start_queue_writer(app.handle());
+        app.manage(AppState::new(dir.clone(), Default::default(), Vec::new(), Vec::new(), writer, false));
+        let state = app.state::<AppState>();
+        let partial = dir.join(".claws-wallpaper-previous.partial");
+        fs::write(&partial, b"previous").unwrap();
+        state.workshop.lock().unwrap().partial = Some(partial.clone());
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let task = RunGuard::begin_with_cleanup(&state, |_, _| true, move |path| {
+            entered.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(3)).unwrap();
+            remove_owned_partial(path)
+        });
+        let check = async {
+            started.await.unwrap();
+            {
+                let mut run = state.workshop.try_lock().expect("filesystem task must not hold the run mutex");
+                assert!(run.active);
+                run.cancelled = true;
+            }
+            assert!(matches!(RunGuard::begin(&state).await, Err(error) if error.to_string().contains("already running")));
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(task, check);
+        assert!(matches!(result, Err(error) if error.to_string().contains("stopped before")));
+        assert!(!state.workshop.lock().unwrap().active);
+        assert!(!partial.exists());
+        let follow_up = RunGuard::begin(&state).await.unwrap();
+        drop(follow_up);
         let _ = fs::remove_dir_all(dir);
     }
 

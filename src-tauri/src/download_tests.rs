@@ -2,7 +2,7 @@
 //! next to that logic; these exercise real files and real child processes.
 //!
 //! Process tests need the yt-dlp stand-in, built with
-//! `cargo build --features test-tools --bin claws-fixture-tool`. Without it they skip.
+//! `cargo build --features test-tools --bin claws-fixture-tool`. CI requires it; local runs can skip.
 //!
 //! Policy tests run the real yt-dlp against `scripts/dev/download-fixtures.py` on
 //! localhost, with the exact arguments `download_policy` builds. They need Python and
@@ -36,15 +36,19 @@ pub(crate) fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The stand-in tool, if it has been built next to the test binary.
+/// An explicit override takes precedence even when missing. Never fall back to a different tool.
 pub(crate) fn fixture_tool() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CLAWS_FIXTURE_TOOL") {
-        return Some(PathBuf::from(path));
+    let tool = std::env::var_os("CLAWS_FIXTURE_TOOL").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        // target/debug/deps/<test>.exe -> target/debug/claws-fixture-tool.exe
+        Some(exe.parent()?.parent()?.join(format!("claws-fixture-tool{}", std::env::consts::EXE_SUFFIX)))
+    });
+    if tool.as_ref().is_some_and(|path| path.is_file()) {
+        return tool;
     }
-    let exe = std::env::current_exe().ok()?;
-    // target/debug/deps/<test>.exe -> target/debug/claws-fixture-tool.exe
-    let candidate = exe.parent()?.parent()?.join(format!("claws-fixture-tool{}", std::env::consts::EXE_SUFFIX));
-    candidate.is_file().then_some(candidate)
+    let required = std::env::var("CLAWS_REQUIRE_FIXTURE_TOOL").is_ok_and(|value| value == "1");
+    assert!(!required, "required claws-fixture-tool missing ({tool:?}). Build with --features test-tools --bin claws-fixture-tool");
+    None
 }
 
 #[test]
