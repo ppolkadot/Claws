@@ -40,8 +40,43 @@ function Assert-Version([string]$Expected, [string]$ExpectedHash) {
     }
 }
 
+# The app also owns a single-instance helper window; match the real title and process.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class ClawsSmokeWindow {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+
+    public static IntPtr Find(uint processId) {
+        IntPtr match = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hwnd, IntPtr param) {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != processId || !IsWindowVisible(hwnd)) return true;
+            StringBuilder title = new StringBuilder(256);
+            GetWindowText(hwnd, title, title.Capacity);
+            if (!String.Equals(title.ToString(), "Claws", StringComparison.Ordinal)) return true;
+            match = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return match;
+    }
+
+    public static bool Close(IntPtr hwnd) {
+        return hwnd != IntPtr.Zero && PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
+
 function Launch-And-Close([switch]$OnFreshProfile) {
-    # The window must be visible for MainWindowHandle to detect successful native startup.
+    # Use the actual visible app window, not the first window returned by Process.
     $p = Start-Process -FilePath $app -WindowStyle Normal -PassThru
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(35)
@@ -49,11 +84,12 @@ function Launch-And-Close([switch]$OnFreshProfile) {
             Start-Sleep -Milliseconds 250
             $p.Refresh()
             if ($p.HasExited) { throw "Claws quit before its window appeared: $($p.ExitCode)." }
-        } until ($p.MainWindowHandle -ne [IntPtr]::Zero -or [DateTime]::UtcNow -ge $deadline)
-        if ($p.MainWindowHandle -eq [IntPtr]::Zero -or $p.MainWindowTitle -ne 'Claws') {
-            throw "Claws main window did not appear. Title: $($p.MainWindowTitle)"
+            $window = [ClawsSmokeWindow]::Find([uint32]$p.Id)
+        } until ($window -ne [IntPtr]::Zero -or [DateTime]::UtcNow -ge $deadline)
+        if ($window -eq [IntPtr]::Zero) {
+            throw "Claws main window did not appear within 35 seconds."
         }
-        if (-not $p.CloseMainWindow()) { throw 'Could not close the Claws window.' }
+        if (-not [ClawsSmokeWindow]::Close($window)) { throw 'Could not close the Claws window.' }
         if ($OnFreshProfile) {
             # With defaults, closing can leave the app in the tray. Accept exit or a
             # hidden window, then stop this exact smoke process before uninstalling.
@@ -61,10 +97,10 @@ function Launch-And-Close([switch]$OnFreshProfile) {
             do {
                 Start-Sleep -Milliseconds 200
                 $p.Refresh()
-            } until ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero -or
+            } until ($p.HasExited -or [ClawsSmokeWindow]::Find([uint32]$p.Id) -eq [IntPtr]::Zero -or
                 [DateTime]::UtcNow -ge $deadline)
             if (($p.HasExited -and $p.ExitCode -ne 0) -or
-                (-not $p.HasExited -and $p.MainWindowHandle -ne [IntPtr]::Zero)) {
+                (-not $p.HasExited -and [ClawsSmokeWindow]::Find([uint32]$p.Id) -ne [IntPtr]::Zero)) {
                 throw 'Closing the fresh Claws window neither exited nor hid it normally.'
             }
         } elseif (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) {
