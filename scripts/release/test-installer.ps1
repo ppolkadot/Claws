@@ -31,10 +31,13 @@ function Run-Installer([string]$Path, [string]$Arguments) {
     } finally { $p.Dispose() }
 }
 
-function Assert-Version([string]$Expected) {
+function Assert-Version([string]$Expected, [string]$ExpectedHash) {
     $f = (Get-Item -LiteralPath $app).VersionInfo
     $found = "$($f.FileMajorPart).$($f.FileMinorPart).$($f.FileBuildPart)"
     if ($found -ne $Expected) { throw "Expected Claws $Expected; installed $found." }
+    if ($ExpectedHash -and (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $ExpectedHash) {
+        throw "Installed executable does not match the clean $Expected baseline."
+    }
 }
 
 function Launch-And-Close([switch]$OnFreshProfile) {
@@ -85,6 +88,7 @@ function Remove-InstalledApp {
 $d = "/S /D=$installDir"
 Run-Installer $Installer $d
 Assert-Version $Version
+$candidateExeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
 Launch-And-Close -OnFreshProfile
 Remove-InstalledApp
 Write-Host "Clean install, startup and uninstall: $Version"
@@ -96,6 +100,7 @@ if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne '091860cf9a2321a
 }
 Run-Installer $old $d
 Assert-Version '1.0.9'
+$legacyExeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 [IO.File]::WriteAllText($settings, (@{
     schemaVersion = 2
@@ -122,12 +127,14 @@ $keptHash = (Get-FileHash -LiteralPath $kept -Algorithm SHA256).Hash
 function Assert-PreservedState {
     $s = Get-Content -LiteralPath $settings -Raw -Encoding UTF8 | ConvertFrom-Json
     $q = Get-Content -LiteralPath $queue -Raw -Encoding UTF8 | ConvertFrom-Json
-    $h = @(Get-Content -LiteralPath $history -Raw -Encoding UTF8 | ConvertFrom-Json)
+    $h = Get-Content -LiteralPath $history -Raw -Encoding UTF8 | ConvertFrom-Json -NoEnumerate
     $job = @($q.jobs | Where-Object id -eq 'smoke-paused')
     $entry = @($h | Where-Object id -eq 'smoke-history')
     if ($s.schemaVersion -ne 2 -or $s.keepRunning -ne $false -or $s.theme -ne 'light' -or
-        $s.outputDir -ne $fixtureDir -or $q.schemaVersion -ne 3 -or $job.Count -ne 1 -or
+        $s.outputDir -ne $fixtureDir -or $q.schemaVersion -ne 3 -or
+        $q.jobs -isnot [array] -or $h -isnot [array] -or $job.Count -ne 1 -or
         $job[0].status -ne 'paused' -or $job[0].options.maxHeight -ne 720 -or
+        $job[0].progress -ne 0.25 -or $job[0].downloadedBytes -ne 100 -or $job[0].totalBytes -ne 400 -or
         $entry.Count -ne 1 -or $entry[0].filePath -ne $kept -or
         (Get-FileHash -LiteralPath $kept -Algorithm SHA256).Hash -ne $keptHash) {
         throw 'The fixture settings, paused job, Library record, or saved file changed.'
@@ -138,19 +145,19 @@ Launch-And-Close
 Assert-PreservedState
 
 Run-Installer $Installer $d
-Assert-Version $Version
+Assert-Version $Version $candidateExeHash
 Launch-And-Close
 Assert-PreservedState
 Write-Host "Upgrade: 1.0.9 -> $Version (startup, clean exit and saved state verified)"
 
 Run-Installer $old $d
-Assert-Version '1.0.9'
+Assert-Version '1.0.9' $legacyExeHash
 Launch-And-Close
 Assert-PreservedState
 Write-Host "Rollback: $Version -> 1.0.9 (startup, clean exit and saved state verified)"
 
 Run-Installer $Installer $d
-Assert-Version $Version
+Assert-Version $Version $candidateExeHash
 Launch-And-Close
 Assert-PreservedState
 Remove-InstalledApp

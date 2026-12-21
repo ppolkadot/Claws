@@ -82,20 +82,28 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $appVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $packageVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($appVersion -ne $packageVersion) { throw 'Release versions disagree.' }
+          $expectedVersion = $env:GITHUB_REF_NAME -replace '^release/', ''
+          if ($expectedVersion -notmatch '^\d+\.\d+\.\d+$' -or
+              $appVersion -ne $expectedVersion -or $packageVersion -ne $expectedVersion) {
+            throw 'Release branch and manifests disagree on the release version.'
+          }
           $dir = 'src-tauri/target/release/bundle/nsis'
           $asset = Join-Path $dir "Claws_${appVersion}_x64-setup.exe"
+          $before = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash
           & scripts/release/test-installer.ps1 -Installer $asset -Version $appVersion
-          $sha = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $stage = Join-Path $env:RUNNER_TEMP 'claws-verified-release'
+          New-Item -ItemType Directory -Path $stage | Out-Null
           $leaf = Split-Path -Leaf $asset
-          "$sha  $leaf" | Set-Content -LiteralPath "$asset.sha256" -Encoding ascii
+          $verified = Join-Path $stage $leaf
+          Copy-Item -LiteralPath $asset -Destination $verified
+          $sha = (Get-FileHash -LiteralPath $verified -Algorithm SHA256).Hash
+          if ($sha -ne $before) { throw 'Installer bytes changed during the smoke test.' }
+          "$($sha.ToLowerInvariant())  $leaf" | Set-Content -LiteralPath "$verified.sha256" -Encoding ascii
 
       - name: Upload verified installer and checksum
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
         uses: actions/upload-artifact@v4
         with:
           name: claws-windows-x64
-          path: |
-            src-tauri/target/release/bundle/nsis/Claws_*_x64-setup.exe
-            src-tauri/target/release/bundle/nsis/Claws_*_x64-setup.exe.sha256
+          path: ${{ runner.temp }}/claws-verified-release
           if-no-files-found: error

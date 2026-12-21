@@ -29,7 +29,7 @@
 
 ### Downloading
 
-Claws runs on [yt-dlp](https://github.com/yt-dlp/yt-dlp), so it handles any site yt-dlp supports. It has been tested against YouTube; every other site depends on yt-dlp's own support for it. Paste a link, or press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere in the window, and Claws reads the title, artwork, duration and the qualities on offer.
+Claws runs on [yt-dlp](https://github.com/yt-dlp/yt-dlp), so it handles any site yt-dlp supports. Site support follows yt-dlp and can change when sites update. Paste a link, or press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere in the window, and Claws reads the title, artwork, duration and the qualities on offer.
 
 - **Formats.** Best quality, or a cap at any resolution the source actually offers, from 144p to 8K. Choices come from the source's own formats with exact dimensions (`4320p · 7680×4320 · 8K`), portrait video is judged by its shorter side, and nothing is upscaled. Audio can be saved as MP3, M4A, Opus, FLAC, WAV or the original stream; with *Prefer matching source audio* on, a stream already in the chosen format is copied rather than converted. Subtitles come as separate `.srt` files or embedded.
 - **Compatible or Original.** *Compatible* prefers H.264 and AAC in MP4 when the site offers them. *Original* keeps the site's best streams without re-encoding, as MP4 when the container can hold them and MKV otherwise. Some editors cannot open every codec, and remuxing does not change that.
@@ -155,6 +155,8 @@ Changes to the output folder, the filename template, *Embed metadata* and *Prefe
 Settings, the Library, the unfinished queue, downloaded tools and caches live in `%APPDATA%\dev.claws.downloader\`.
 
 ## Troubleshooting
+
+**Claws can’t save the download queue.** Keep Claws open while it retries. Check free space and that Windows still allows Claws to write to its app data folder. The banner clears once your pending changes are saved.
 
 <details>
 <summary><b>The window isn't blurring my desktop</b></summary>

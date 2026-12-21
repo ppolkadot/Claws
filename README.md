@@ -17,7 +17,7 @@ Windows 11, x64 · WebView2 required · The installer is unsigned. Its SHA-256 c
 - **Video, audio, and captions.** Pick from the formats the source offers. Use **Compatible** for editor-friendly video where available, or **Original** to keep the source streams. Export captions without downloading the video. Site support depends on [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - **Playlists and batches.** Pick individual playlist entries or paste several links, one per line. Pause or cancel jobs in the queue.
 - **Spotify track links.** Claws searches YouTube and lets you choose a match. The audio comes from YouTube and may be a different recording.
-- **Wallpaper Engine.** Claws exports individual Workshop items already downloaded by Steam to your Wallpaper Engine library. It can save a project as ZIP, copy or convert video wallpapers, and record supported scene and web wallpapers. See the [Wallpaper Engine guide](docs/USER_GUIDE.md#wallpaper-engine) for requirements and limits.
+- **Wallpaper Engine.** Save individual Workshop items that Steam has already downloaded. Claws can save the project as ZIP, copy or convert video wallpapers, and record supported scene and web wallpapers. Files go to your Claws download folder. See the [Wallpaper Engine guide](docs/USER_GUIDE.md#wallpaper-engine) for requirements and limits.
 
 ## Where your data goes
 
