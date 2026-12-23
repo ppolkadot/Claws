@@ -18,7 +18,7 @@ pub type FreeSpace = Box<dyn Fn(&std::path::Path) -> std::io::Result<u64> + Send
 ///
 /// Lock order, outermost first: the Library mutation lock (`history_mutation`, taken before
 /// anything else it needs), `store`'s write lock, `running`, `jobs`, `live_jobs`.
-/// `settings`, `history`, `probes`, `recent_probes`, `pending_cleanup`, `quarantined`,
+/// `settings`, `history`, `probes`, `recent_probes`, `pending_cleanup`, `retrying`, `quarantined`,
 /// `destinations` and `disk_ledger` are leaf locks and are never held while another one is taken (`history`
 /// is only taken, briefly, inside `store`'s write lock or to copy the list).
 pub struct AppState {
@@ -63,6 +63,10 @@ pub struct AppState {
     pub start_hidden: AtomicBool,
     /// Cancelled jobs' files that could not be deleted yet (still in use). Leaf lock.
     pub pending_cleanup: Mutex<Vec<PendingCleanup>>,
+    /// Cancelled downloads to try again once the record of their old files is saved. Pausing,
+    /// cancelling, removing or quitting takes one out, and then it is not started. It is taken out
+    /// to be started, or because it is not to be, only while `running` is held. Leaf lock.
+    pub retrying: Mutex<HashSet<String>>,
     /// Work folders that a tool Claws could not end may still be using. Nothing uses or deletes
     /// one again before the next start: ending Claws ends the tool's job, and until then nobody
     /// can say that it is gone. Leaf lock, set while `running` still holds the download.
@@ -120,6 +124,7 @@ impl AppState {
             recent_probes: Mutex::new(Vec::new()),
             start_hidden: AtomicBool::new(start_hidden),
             pending_cleanup: Mutex::new(pending_cleanup),
+            retrying: Mutex::default(),
             quarantined: Mutex::default(),
             destinations: Mutex::new(HashSet::new()),
             queue_revision: AtomicU64::new(0),

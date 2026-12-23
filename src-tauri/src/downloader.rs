@@ -814,6 +814,7 @@ pub fn pause(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     {
         let mut running = state.running.lock().unwrap();
+        state.retrying.lock().unwrap().remove(id);
         if let Some(entry) = running.get_mut(id) {
             entry.request(Intent::Pause);
             if let Some(process) = &entry.process {
@@ -834,23 +835,52 @@ pub fn pause(app: &AppHandle, id: &str) {
 }
 
 pub fn resume(app: &AppHandle, id: &str) {
+    if let Some(job) = find_job(app, id).filter(owes_cleanup) {
+        return retry_once_recorded(app, job);
+    }
     requeue(app, id);
     // The reset is saved by the start's own barrier before anything is written.
     persist_queue(app);
     pump(app);
 }
 
+/// Tries a cancelled download again whose old files only the queue remembers. The new attempt
+/// forgets them, so they are recorded first. That waits for the disk, on a thread of its own.
+fn retry_once_recorded(app: &AppHandle, job: Job) {
+    // Pressed again meanwhile: it is on its way.
+    if !app.state::<AppState>().retrying.lock().unwrap().insert(job.id.clone()) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let recorded = register_cleanup(&app, &PendingCleanup::of(&job));
+        let state = app.state::<AppState>();
+        let wanted = {
+            let running = state.running.lock().unwrap();
+            // Whoever took it out came later than Try Again, and wins.
+            let wanted = state.retrying.lock().unwrap().remove(&job.id);
+            if wanted && recorded.is_ok() {
+                queue_again(&app, &running, &job.id);
+            }
+            wanted
+        };
+        match recorded {
+            Err(e) if wanted => notify(&app, format!("{e} The download was not started again.")),
+            Ok(()) if wanted => {
+                persist_queue(&app);
+                pump(&app);
+            }
+            _ => {}
+        }
+    });
+}
+
 /// The caller saves and pumps.
 fn requeue(app: &AppHandle, id: &str) {
-    // A new attempt forgets the work folder of the one just cancelled.
-    if let Some(job) = find_job(app, id).filter(owes_cleanup) {
-        if let Err(e) = register_cleanup(app, &PendingCleanup::of(&job)) {
-            notify(app, format!("{e} The download was not started again."));
-            return;
-        }
-    }
-    let state = app.state::<AppState>();
-    let running = state.running.lock().unwrap();
+    queue_again(app, &app.state::<AppState>().running.lock().unwrap(), id);
+}
+
+fn queue_again(app: &AppHandle, running: &HashMap<String, Running>, id: &str) {
     // A job whose process is still winding down is settled by `finish` first.
     if !running.contains_key(id) {
         update_job(app, id, |j| match j.status {
@@ -868,6 +898,13 @@ fn requeue(app: &AppHandle, id: &str) {
     }
 }
 
+/// None of the downloads that wait for their record in `retry_once_recorded` starts any more.
+fn forget_retries(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let _running = state.running.lock().unwrap();
+    state.retrying.lock().unwrap().clear();
+}
+
 fn ids_with(app: &AppHandle, statuses: &[JobStatus]) -> Vec<String> {
     let state = app.state::<AppState>();
     let jobs = state.jobs.lock().unwrap();
@@ -876,6 +913,7 @@ fn ids_with(app: &AppHandle, statuses: &[JobStatus]) -> Vec<String> {
 
 /// Goes through `pause`, so a job that finishes meanwhile still completes.
 pub fn pause_all(app: &AppHandle) -> usize {
+    forget_retries(app);
     let ids = ids_with(app, &[JobStatus::Queued, JobStatus::Downloading, JobStatus::Processing]);
     for id in &ids {
         pause(app, id);
@@ -994,6 +1032,7 @@ pub fn cancel(app: &AppHandle, id: &str) {
         #[cfg(test)]
         let _ = crate::test_points::reached("cancel: marker read", id);
         let mut running = state.running.lock().unwrap();
+        state.retrying.lock().unwrap().remove(id);
         if let Some(entry) = running.get_mut(id) {
             // `finish` settles it, and looks at the marker again once the worker is done with it.
             if files == CancelledFiles::Published {
@@ -1220,6 +1259,11 @@ pub fn retry_pending_cleanup(app: &AppHandle, mut items: Vec<PendingCleanup>) {
 
 pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
+    // First: a new attempt must not begin once its files have been looked up here.
+    {
+        let _running = state.running.lock().unwrap();
+        state.retrying.lock().unwrap().remove(id);
+    }
     let Some(job) = find_job(app, id) else { return Ok(()) };
     let leftovers = PendingCleanup::of(&job);
     // Finished downloads keep their file; anything unfinished loses its leftovers.
@@ -1395,10 +1439,17 @@ fn settle_downloads(app: &AppHandle, quit: Quit) {
     // Bounded: a worker stuck behind a tool install cannot finish; the fix-up covers it.
     // A settings save already begun is let through; its file is replaced whole or not at all.
     let deadline = Instant::now() + quit.settle;
-    let busy = || state.workers.load(Ordering::SeqCst) > 0 || state.settings_saves.load(Ordering::SeqCst) > 0;
+    // So is a new attempt whose old files are being recorded: it comes back paused.
+    let busy = || {
+        state.workers.load(Ordering::SeqCst) > 0
+            || state.settings_saves.load(Ordering::SeqCst) > 0
+            || !state.retrying.lock().unwrap().is_empty()
+    };
     while busy() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
+    // From here on the queue is settled and saved, so no other may begin.
+    forget_retries(app);
 
     // A stop request is not a final outcome. In particular finish() can clear a Cancel
     // after publication, even when Library persistence fails and the queue still has the job.
@@ -2595,16 +2646,20 @@ pub(crate) mod tests {
         t.wait_job(&id, |job| job.downloaded_bytes.is_some(), "the download");
         pause(t.handle(), &id);
         crate::lifecycle_tests::wait_until("the worker to end", || t.state().workers.load(Ordering::SeqCst) == 0);
-        let job = update_job(t.handle(), &id, |job| {
+        cancel_without_worker(t, &id);
+        let workspace = find_job(t.handle(), &id).unwrap().workspace.unwrap().path;
+        (id, workspace)
+    }
+
+    /// A download that has been asked to stop, and whose worker is gone without settling that.
+    pub(crate) fn cancel_without_worker(t: &crate::lifecycle_tests::TestApp, id: &str) {
+        let job = update_job(t.handle(), id, |job| {
             job.status = JobStatus::Downloading;
             job.cancel_requested = true;
-        })
-        .unwrap();
-        let workspace = job.workspace.clone().unwrap();
-        t.state().running.lock().unwrap().insert(id.clone(), Running {
-            process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: Some(workspace.clone()),
         });
-        (id, workspace.path)
+        t.state().running.lock().unwrap().insert(id.to_string(), Running {
+            process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: job.unwrap().workspace,
+        });
     }
 
     /// A download that is claimed and has no worker, for `run_here`.

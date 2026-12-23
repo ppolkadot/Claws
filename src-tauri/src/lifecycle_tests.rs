@@ -2873,3 +2873,100 @@ fn a_record_that_cannot_be_saved_again_is_not_forgotten() {
     assert!(downloader::remove(t.handle(), &id).is_err());
     assert_eq!(*t.state().pending_cleanup.lock().unwrap(), [earlier], "the next save would drop the only record of these files");
 }
+
+/// A cancelled download whose deletion could not be recorded.
+fn owing_cancel(t: &TestApp, name: &str) -> (String, PathBuf) {
+    t.block("cleanup.json");
+    let id = t.enqueue(&format!("https://fixture.invalid/hang/{name}"));
+    let workspace = t.wait_job(&id, running, "the download to run").workspace.unwrap().path;
+    downloader::cancel(t.handle(), &id);
+    t.wait_job(&id, |j| j.status == JobStatus::Cancelled, "the cancel");
+    wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+    t.unblock("cleanup.json");
+    assert!(t.job(&id).unwrap().cancel_requested && workspace.exists());
+    (id, workspace)
+}
+
+#[test]
+fn trying_again_behind_a_slow_disk_leaves_its_thread_free_and_later_presses_win() {
+    for then in ["nothing", "try again", "cancel", "pause", "pause all", "remove"] {
+        let Some(t) = TestApp::new("retry-slow") else { return };
+        let (id, old) = owing_cancel(&t, "slow");
+        let slow = SlowStore::hold(&t.dir);
+        let started = Instant::now();
+        downloader::resume(t.handle(), &id);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "{then}: the press waited {took:?} for the disk");
+        assert_eq!(t.job(&id).unwrap().status, JobStatus::Cancelled, "{then}: started before the old files had a record");
+        match then {
+            "try again" => downloader::resume(t.handle(), &id),
+            "cancel" => downloader::cancel(t.handle(), &id),
+            "pause" => downloader::pause(t.handle(), &id),
+            "pause all" => {
+                downloader::pause_all(t.handle());
+            }
+            _ => {}
+        }
+        drop(slow);
+        match then {
+            "nothing" | "try again" => {
+                let job = t.wait_job(&id, running, "the retry");
+                assert_eq!((job.attempt, t.starts().len()), (1, 2), "{then}");
+                assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains(&id), "{then}: nothing remembers the old files");
+            }
+            "remove" => {
+                downloader::remove(t.handle(), &id).unwrap();
+                std::thread::sleep(Duration::from_millis(1000));
+                assert!(t.job(&id).is_none(), "a removed job came back");
+                wait_until("the work folder to go", || !old.exists());
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(1000));
+                assert_eq!((t.job(&id).unwrap().status, t.starts().len()), (JobStatus::Cancelled, 1), "{then}: started although stopped after");
+            }
+        }
+    }
+}
+
+#[test]
+fn quitting_right_after_trying_again_keeps_the_new_attempt() {
+    let Some(t) = TestApp::new("retry-quit") else { return };
+    let (id, old) = owing_cancel(&t, "quit");
+    let slow = SlowStore::hold(&t.dir);
+    downloader::resume(t.handle(), &id);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(slow);
+    });
+    let t = t.restart();
+    release.join().unwrap();
+    let job = t.job(&id).expect("the retry is kept");
+    assert_eq!((job.status, job.attempt, job.cancel_requested), (JobStatus::Paused, 1, false));
+    wait_until("the old work folder to go", || !old.exists());
+}
+
+/// The save of the old files' record takes longer than quitting waits for it.
+#[test]
+fn a_retry_that_quitting_could_not_wait_for_changes_nothing_afterwards() {
+    let Some(t) = TestApp::new("retry-late") else { return };
+    let (id, old) = owing_cancel(&t, "late");
+    let (arrived, saving) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup not saved yet", &id, move || {
+        arrived.send(()).unwrap();
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    downloader::resume(t.handle(), &id);
+    saving.recv_timeout(Duration::from_secs(20)).expect("the record is being saved");
+    downloader::shutdown_with(t.handle(), downloader::Quit { settle: Duration::from_millis(100), ..downloader::QUIT });
+    go.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let job = t.job(&id).unwrap();
+    assert_eq!((job.status, job.attempt, t.starts().len()), (JobStatus::Cancelled, 0, 1), "it began a new attempt after the last save");
+    let saved = t.saved_queue();
+    assert!(saved.iter().all(|job| job.id != id || (job.status == JobStatus::Cancelled && job.attempt == 0)), "{saved:?}");
+    let t = t.restart();
+    wait_until("the old work folder to go", || !old.exists());
+    assert_eq!(t.starts().len(), 1);
+}
