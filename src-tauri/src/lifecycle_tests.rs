@@ -2608,6 +2608,19 @@ fn removing_a_running_download_records_its_work_folder_before_it_leaves_the_queu
 }
 
 #[test]
+fn the_cleanup_at_start_leaves_a_download_alone_whose_worker_still_runs() {
+    let Some(t) = TestApp::new("owner-live") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/live");
+    let workspace = t.wait_job(&id, |job| job.downloaded_bytes.is_some(), "the download to run").workspace.unwrap();
+    // Removed while Claws is still busy with what it found at its start.
+    t.state().pending_cleanup.lock().unwrap().push(downloader::PendingCleanup { job_id: id.clone(), workspace: Some(workspace.clone()), legacy: Vec::new() });
+    downloader::retry_pending_cleanup(t.handle());
+    assert_eq!(part_file(&workspace.path), b"partial");
+    downloader::remove(t.handle(), &id).unwrap();
+    wait_until("the work folder to go", || !workspace.path.exists());
+}
+
+#[test]
 fn a_download_still_in_the_queue_keeps_its_files_whatever_the_cleanup_list_says() {
     let Some(t) = TestApp::new("owner-queue") else { return };
     let id = t.enqueue("https://fixture.invalid/hang/stays");

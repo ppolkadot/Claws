@@ -1032,21 +1032,15 @@ fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
 /// Deletes a job's leftovers once the state that explains the deletion and the record
 /// that finishes it after a crash are both on disk; otherwise deletes nothing. Blocking.
 fn cleanup_when_recorded(app: &AppHandle, item: PendingCleanup) {
-    if record_cleanup(app, &item) {
-        cleanup_now(app, item);
-    }
-}
-
-/// Whether both are on disk.
-fn record_cleanup(app: &AppHandle, item: &PendingCleanup) -> bool {
     if item.is_empty() {
-        return false;
+        return;
     }
-    let recorded = flush_queue(app).and_then(|()| register_cleanup(app, item));
-    if let Err(e) = &recorded {
-        notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted."));
+    match flush_queue(app).and_then(|()| register_cleanup(app, &item)) {
+        Ok(()) => {
+            cleanup_now(app, item);
+        }
+        Err(e) => notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted.")),
     }
-    recorded.is_ok()
 }
 
 fn spawn_cleanup(app: &AppHandle, item: PendingCleanup) {
@@ -1059,10 +1053,23 @@ fn spawn_cleanup(app: &AppHandle, item: PendingCleanup) {
     });
 }
 
+/// Whether a tool that could not be ended may still be using this work folder.
+fn quarantined(app: &AppHandle, workspace: &WorkspaceRef) -> bool {
+    app.state::<AppState>().quarantined.lock().unwrap().contains(workspace)
+}
+
+/// What to do about a download whose work folder is quarantined.
+const QUARANTINED: &str = "Something this download started could not be stopped and may still be running, so its files were left alone. Quit Claws from its icon in the notification area and open it again before you continue this download.";
+
 /// Deletes a job's leftovers now. If Windows still holds a file, the cleanup is saved
 /// and retried at the next start rather than reported as done.
 fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
     let state = app.state::<AppState>();
+    if item.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace)) {
+        // Its record stays, and the next start deletes it.
+        notify(app, "Something a cancelled download started could not be stopped and may still be running. Its unfinished files will be removed the next time Claws starts.");
+        return false;
+    }
     remove_partials_now(&item.legacy);
     let removed = match &item.workspace {
         // A finished download's retained side file is not an unfinished leftover, even when the job
@@ -1107,7 +1114,12 @@ fn save_pending_cleanup(app: &AppHandle) -> Result<()> {
 
 /// Retries cleanups that could not finish earlier because a file was still in use.
 pub fn retry_pending_cleanup(app: &AppHandle) {
-    let items = app.state::<AppState>().pending_cleanup.lock().unwrap().clone();
+    let state = app.state::<AppState>();
+    let mut items = state.pending_cleanup.lock().unwrap().clone();
+    // One removed just now is recorded already, and its worker is still ending its tool: that
+    // worker cleans up after it.
+    let live = state.live_jobs.lock().unwrap().clone();
+    items.retain(|item| !live.contains(&item.job_id));
     for item in items {
         cleanup_now(app, item);
     }
@@ -1449,8 +1461,6 @@ struct Outcome {
     /// The work folder still holds something of value (a withheld side file, or a
     /// completion not yet recorded), so it is not cleaned up.
     keep_workspace: bool,
-    /// Something the run started may still be running, with files in the work folder.
-    still_running: bool,
     error: Option<String>,
     final_path: Option<String>,
     /// The caption files a transcript run reported; `None` until (or unless) it does.
@@ -1467,7 +1477,6 @@ impl Outcome {
             success: false,
             published: false,
             keep_workspace: false,
-            still_running: false,
             error: Some(message.into()),
             final_path: None,
             captions: None,
@@ -1543,7 +1552,6 @@ async fn run_prepared(
             success: true,
             published: false,
             keep_workspace: false,
-            still_running: false,
             error: None,
             final_path: None,
             captions: None,
@@ -1707,7 +1715,6 @@ async fn run_prepared(
         success: false,
         published: false,
         keep_workspace: false,
-        still_running: false,
         error: None,
         final_path: None,
         captions: None,
@@ -1749,8 +1756,16 @@ async fn run_prepared(
     let ended = tokio::try_join!(reading, child.wait());
     ledger_ticker.abort();
     ticker_live.store(false, Ordering::SeqCst);
-    if let Some(entry) = state.running.lock().unwrap().get_mut(id) {
-        entry.process = None;
+    {
+        let mut running = state.running.lock().unwrap();
+        if ended.is_err() {
+            // Before anyone can find the download stopped: until `finish` lets go of it,
+            // every other action leaves it to `finish`.
+            state.quarantined.lock().unwrap().push(workspace.clone());
+        }
+        if let Some(entry) = running.get_mut(id) {
+            entry.process = None;
+        }
     }
     let stderr_text = if ended.is_ok() {
         stderr_task.await.unwrap_or_default()
@@ -1775,15 +1790,15 @@ async fn run_prepared(
             });
         }
         Err(e) => {
-            outcome.still_running = true;
-            outcome.error = Some(format!("yt-dlp could not be stopped completely ({e}), so Claws left its files where they are. Close Claws, open it again, then press Try Again."));
+            eprintln!("yt-dlp could not be stopped completely: {e}");
+            outcome.error = Some(QUARANTINED.into());
         }
     }
     let stopped = stopped.lock().unwrap().take();
     if let Some(reason) = stopped.filter(|_| !outcome.success) {
         outcome.success = false;
         outcome.kind = Some(FailureKind::LocalIo);
-        outcome.error = Some(reason);
+        outcome.error = Some(if quarantined(app, workspace) { format!("{reason} {QUARANTINED}") } else { reason });
     }
     outcome
 }
@@ -2048,6 +2063,10 @@ async fn prepare(
         }
         frozen
     });
+    // However it came to be started again.
+    if job.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace)) {
+        return Err(QUARANTINED.into());
+    }
     let output = execution.output_dir.clone();
     let id = job.id.clone();
     let attempt = job.attempt;
@@ -2383,22 +2402,18 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     // Window and OS notification work must never run while holding queue locks.
     if let Some(job) = notice {
         crate::desktop::notify_finished(app, &job);
+        // A paused download shows no error of its own.
+        let unsafe_to_resume = job.status == JobStatus::Paused && job.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace));
+        if unsafe_to_resume && !state.shutting_down.load(Ordering::SeqCst) {
+            notify(app, format!("“{}” was paused. {QUARANTINED}", job.title));
+        }
     }
     if let Some(item) = cancelled.filter(|i| !i.is_empty()) {
         // The process tree is gone, but Windows may release its handles a moment later;
         // `remove_workspace` retries, and a folder still in use is retried at next start.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let app = app.clone();
-        let still_running = outcome.still_running;
-        let _ = tokio::task::spawn_blocking(move || {
-            if !still_running {
-                cleanup_when_recorded(&app, item);
-            } else if record_cleanup(&app, &item) {
-                // Nothing is deleted from under a program that may still use it.
-                notify(&app, "Claws could not stop everything a cancelled download started. Its unfinished files will be removed the next time Claws starts.");
-            }
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || cleanup_when_recorded(&app, item)).await;
     } else {
         match flush_queue_async(app).await {
             // In the Library, and retired from the queue: only the marker and disposable
@@ -2495,42 +2510,193 @@ pub(crate) mod tests {
         id
     }
 
-    /// Runs a claimed download on this thread, whose hooks then apply. Whether it ended in time.
+    /// Runs a claimed download on this thread, whose hooks then apply, as the worker `pump` would
+    /// give it. Whether it ended in time.
     #[cfg(windows)]
     fn run_here(t: &crate::lifecycle_tests::TestApp, id: &str) -> bool {
         let (app, id) = (t.handle().clone(), id.to_string());
+        t.state().live_jobs.lock().unwrap().insert(id.clone());
+        t.state().workers.fetch_add(1, Ordering::SeqCst);
+        let _slot = WorkerSlot { app: app.clone(), id: id.clone() };
         tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(app, id)).await }).is_ok()
     }
 
+    /// What a folder holds, by name and size, without opening any of it.
     #[cfg(windows)]
-    #[test]
-    fn a_download_whose_leftover_cannot_be_ended_fails_in_time_and_publishes_nothing() {
-        use crate::owned_process::{hooks, tests::{Sentinel, Watched}};
-        let Some(t) = crate::lifecycle_tests::TestApp::new("unending-download") else { return };
-        let mut sentinel = Sentinel::start(&crate::download_tests::fixture_tool().unwrap());
-        for scenario in ["ok-leave-child", "fail-leave-child"] {
-            let id = claimed(&t, &format!("https://fixture.invalid/{scenario}/{scenario}"));
+    fn listing(folder: &Path) -> Vec<(std::ffi::OsString, u64)> {
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|e| (e.file_name(), e.metadata().unwrap().len())).collect();
+        files.sort();
+        files
+    }
+
+    /// A download that ended while something it started could not be, and that still runs.
+    #[cfg(windows)]
+    struct Unended {
+        t: crate::lifecycle_tests::TestApp,
+        id: String,
+        workspace: std::path::PathBuf,
+        tree: crate::owned_process::ProcessTree,
+        leftovers: Vec<crate::owned_process::tests::Watched>,
+        files: Vec<(std::ffi::OsString, u64)>,
+        starts: usize,
+        /// A partial file in use, as by a program that lets others delete it. Named to be the first
+        /// to go: the file the fixture holds stops a deletion.
+        _open: std::fs::File,
+    }
+
+    #[cfg(windows)]
+    impl Unended {
+        /// `meanwhile` runs on a thread of its own once the tool and its child run.
+        fn new(tag: &str, scenario: &str, meanwhile: impl FnOnce(&AppHandle, &str) + Send + 'static) -> Option<Self> {
+            use crate::owned_process::{hooks, tests::Watched};
+            let t = crate::lifecycle_tests::TestApp::new(&format!("unended-{tag}"))?;
+            let id = claimed(&t, &format!("https://fixture.invalid/{scenario}/{tag}"));
             let tree = std::rc::Rc::new(std::cell::OnceCell::new());
             let kept = tree.clone();
             hooks::at(&hooks::CREATED, move |tree| {
                 tree.set_unending(Some(hooks::Unending::Refused));
                 let _ = kept.set(tree.clone());
             });
+            let (app, job, log) = (t.handle().clone(), id.clone(), t.out.join("fixture-starts.log"));
+            let acting = std::thread::spawn(move || {
+                crate::lifecycle_tests::wait_until("the tool and its child", || std::fs::read_to_string(&log).is_ok_and(|starts| starts.lines().count() == 2));
+                meanwhile(&app, &job);
+            });
             let ended = run_here(&t, &id);
-            let tree = tree.get().unwrap();
-            let leftovers = Watched::tree(tree);
-            tree.set_unending(None);
-            tree.terminate();
-            assert!(ended, "{scenario}: waited for what the tool left running");
-            assert!(!leftovers.is_empty(), "{scenario}: nothing was left, so nothing was tested");
-            let job = find_job(t.handle(), &id).unwrap();
-            assert_eq!(job.status, JobStatus::Failed, "{scenario}");
-            assert!(job.error.as_deref().is_some_and(|error| error.contains("still be running")), "{:?}", job.error);
-            let workspace = job.workspace.unwrap().path;
-            assert!(workspace.join(download_files::MARKER).is_file());
-            assert_eq!(workspace.join("ok-leave-child.mp4").is_file(), scenario == "ok-leave-child");
-            assert!(!t.out.join(format!("{scenario}.mp4")).exists(), "{scenario}: published while something still had its files");
+            acting.join().unwrap();
+            let tree = tree.get().unwrap().clone();
+            let leftovers = Watched::tree(&tree);
+            assert!(ended, "{tag}: waited for what the tool left running");
+            assert!(leftovers.iter().any(Watched::running), "{tag}: nothing was left, so nothing was tested");
+            let workspace = download_files::workspace_path(&t.out, &id, 0);
+            assert!(workspace.join(download_files::MARKER).is_file(), "{tag}: the work folder is gone");
+            let open = std::fs::File::create(workspace.join("0-open.part")).unwrap();
+            let (files, starts) = (listing(&workspace), t.starts().len());
+            // Room for a worker, should anything start one.
+            t.state().settings.lock().unwrap().max_concurrent = 4;
+            Some(Self { t, id, workspace, tree, leftovers, files, starts, _open: open })
         }
+
+        fn job(&self) -> Job {
+            find_job(self.t.handle(), &self.id).unwrap()
+        }
+
+        /// Nothing was deleted, nothing ran there again, and what uses the files still does.
+        fn assert_left_alone(&self, after: &str) {
+            crate::lifecycle_tests::wait_until("the workers to end", || self.t.state().workers.load(Ordering::SeqCst) == 0);
+            std::thread::sleep(Duration::from_millis(700));
+            assert_eq!(listing(&self.workspace), self.files, "{after}");
+            let here = format!("{} ", self.workspace.display());
+            assert_eq!(self.t.starts().iter().filter(|start| start.contains(&here)).count(), self.starts, "{after}: it ran in the same folder");
+            assert!(self.leftovers.iter().any(crate::owned_process::tests::Watched::running), "{after}: nothing was in use any more");
+        }
+
+        fn assert_refused(&self, after: &str) {
+            self.assert_left_alone(after);
+            let job = self.job();
+            assert_eq!(job.status, JobStatus::Failed, "{after}");
+            assert!(job.error.as_deref().is_some_and(|error| error.contains("still be running") && error.contains("Quit Claws")), "{after}: {:?}", job.error);
+            assert_eq!(job.workspace.unwrap().path, self.workspace, "{after}: the job let go of its folder");
+        }
+
+        fn assert_recorded(&self, after: &str) {
+            let read = || std::fs::read_to_string(self.t.dir.join("cleanup.json")).unwrap_or_default();
+            crate::lifecycle_tests::wait_until("the folder to be recorded", || read().contains(&self.id));
+            self.assert_left_alone(after);
+            assert!(read().contains(&self.id), "{after}: nothing remembers the folder any more");
+        }
+
+        fn release(&self) {
+            self.tree.set_unending(None);
+            self.tree.terminate();
+            assert!(self.leftovers.iter().all(|leftover| leftover.ends_within(Duration::from_secs(10))));
+        }
+
+        /// Quits while the files are in use, then starts Claws again once they are not.
+        fn restart(self) -> (crate::lifecycle_tests::TestApp, String, std::path::PathBuf) {
+            shutdown(self.t.handle());
+            self.assert_left_alone("quitting");
+            self.release();
+            let Self { t, id, workspace, .. } = self;
+            (t.restart(), id, workspace)
+        }
+    }
+
+    /// While something may still use a download's work folder, nothing Claws can be told to do
+    /// uses or deletes it. After a restart everything goes on as usual.
+    #[cfg(windows)]
+    #[test]
+    fn a_download_whose_leftover_cannot_be_ended_fails_in_time_and_publishes_nothing() {
+        use crate::owned_process::tests::Sentinel;
+        let Some(tool) = crate::download_tests::fixture_tool() else { return };
+        let mut sentinel = Sentinel::start(&tool);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let Some(left) = Unended::new("retried", "ok-leave-child", |_, _| {}) else { return };
+                left.assert_refused("the download");
+                assert!(left.workspace.join("retried.mp4").is_file());
+                assert!(!left.t.out.join("retried.mp4").exists(), "published while something still had its files");
+                resume(left.t.handle(), &left.id);
+                left.assert_refused("Try Again");
+                retry_failed(left.t.handle());
+                left.assert_refused("Retry failed");
+                // Whatever may have queued it.
+                update_job(left.t.handle(), &left.id, |job| job.status = JobStatus::Queued);
+                pump(left.t.handle());
+                left.assert_refused("the queue");
+                let (t, id, _) = left.restart();
+                resume(t.handle(), &id);
+                t.wait_job(&id, |job| job.status == JobStatus::Completed, "the retry after a restart");
+                assert!(t.out.join("retried.mp4").is_file());
+            });
+            scope.spawn(|| {
+                let Some(left) = Unended::new("paused", "hold-tree", pause) else { return };
+                assert_eq!(left.job().status, JobStatus::Paused);
+                resume(left.t.handle(), &left.id);
+                left.assert_refused("Resume");
+                update_job(left.t.handle(), &left.id, |job| job.status = JobStatus::Paused);
+                resume_all(left.t.handle());
+                left.assert_refused("Resume all");
+                let (t, id, workspace) = left.restart();
+                assert_eq!(find_job(t.handle(), &id).unwrap().status, JobStatus::Failed);
+                assert!(workspace.join("0-open.part").is_file(), "a download in the queue lost its files");
+            });
+            scope.spawn(|| {
+                let Some(left) = Unended::new("cancelled", "ok-leave-child", |_, _| {}) else { return };
+                cancel(left.t.handle(), &left.id);
+                assert_eq!(left.job().status, JobStatus::Cancelled);
+                left.assert_recorded("Cancel");
+                // A new attempt has a folder of its own, and is an ordinary download.
+                resume(left.t.handle(), &left.id);
+                let again = left.t.wait_job(&left.id, |job| job.status == JobStatus::Completed, "a new attempt");
+                assert_ne!(again.workspace.unwrap().path, left.workspace);
+                assert!(left.t.out.join("cancelled.mp4").is_file());
+                left.assert_recorded("a new attempt");
+                clear_finished(left.t.handle());
+                left.assert_recorded("Clear");
+                let (_t, _, workspace) = left.restart();
+                assert!(!workspace.exists(), "the next start did not delete it");
+            });
+            scope.spawn(|| {
+                let Some(left) = Unended::new("removed", "fail-leave-child", |_, _| {}) else { return };
+                left.assert_refused("the download");
+                remove(left.t.handle(), &left.id).unwrap();
+                assert!(find_job(left.t.handle(), &left.id).is_none());
+                left.assert_recorded("Remove");
+                let (_t, _, workspace) = left.restart();
+                assert!(!workspace.exists(), "the next start did not delete it");
+            });
+            scope.spawn(|| {
+                // Long enough for the worker to be done, so that quitting looks at what it left.
+                let quit = Quit { settle: Duration::from_secs(12), ..QUIT };
+                let Some(left) = Unended::new("quit", "hold-tree", move |app, id| {
+                    remove(app, id).unwrap();
+                    shutdown_with(app, quit);
+                }) else { return };
+                left.assert_recorded("quitting");
+                left.release();
+            });
+        });
         sentinel.assert_untouched();
     }
 
