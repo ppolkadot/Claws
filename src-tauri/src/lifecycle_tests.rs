@@ -2970,3 +2970,49 @@ fn a_retry_that_quitting_could_not_wait_for_changes_nothing_afterwards() {
     wait_until("the old work folder to go", || !old.exists());
     assert_eq!(t.starts().len(), 1);
 }
+
+/// A download of a version without work folders: its partial files are named in the job.
+#[test]
+fn the_partial_files_of_a_download_from_an_older_version_are_never_forgotten() {
+    for way in ["cancelled", "cleared", "removed", "retried", "cancelled as it runs", "quit"] {
+        let Some(t) = TestApp::new("legacy-owner") else { return };
+        std::fs::create_dir_all(&t.out).unwrap();
+        let (part, own) = (t.out.join("old.f137.mp4.part"), t.out.join("old.f137.mp4"));
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&own, b"the user's own").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = serde_json::json!({"id": id, "url": "https://fixture.invalid/hang/old", "title": "Old", "options": {}, "status": "paused", "progress": 0.5, "createdAt": 1, "partialFiles": [own]});
+        t.state().jobs.lock().unwrap().push(serde_json::from_value(job).unwrap());
+        t.block("cleanup.json");
+        match way {
+            "quit" => downloader::tests::cancel_without_worker(&t, &id),
+            "cancelled as it runs" => {
+                downloader::resume(t.handle(), &id);
+                t.wait_job(&id, running, "the download to run");
+                downloader::cancel(t.handle(), &id);
+            }
+            _ => downloader::cancel(t.handle(), &id),
+        }
+        if way != "quit" {
+            t.wait_job(&id, |job| job.status == JobStatus::Cancelled, "the cancel");
+            std::thread::sleep(Duration::from_millis(700)); // a deletion would have run by now
+        }
+        match way {
+            "cleared" => downloader::clear_finished(t.handle()),
+            "removed" => assert!(downloader::remove(t.handle(), &id).is_err(), "removed although its files have no record"),
+            "retried" => {
+                downloader::resume(t.handle(), &id);
+                std::thread::sleep(Duration::from_millis(500));
+                assert_eq!(t.job(&id).unwrap().status, JobStatus::Cancelled, "the new attempt would forget them");
+            }
+            _ => {}
+        }
+        let t = t.restart_after(|dir| {
+            assert!(part.exists(), "{way}: deleted without a record");
+            std::fs::remove_dir_all(dir.join("cleanup.json")).unwrap();
+        });
+        wait_until(&format!("the partial file to go ({way})"), || !part.exists());
+        assert_eq!(std::fs::read(&own).unwrap(), b"the user's own");
+        wait_until("the queue to let go of it", || !t.saved_queue().iter().any(|job| job.id == id));
+    }
+}

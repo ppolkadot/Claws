@@ -366,11 +366,11 @@ fn emit_job(app: &AppHandle, job: &Job) {
     let _ = app.emit("job-update", JobEvent::of(job));
 }
 
-/// Whether the queue is all that remembers this cancelled job's work folder: its deletion is
-/// not in cleanup.json yet. Until it is, the job stays in the saved queue, and a start that
-/// finds it there cancels it again.
+/// Whether the queue is all that remembers the files of this cancelled job (its work folder, or
+/// the partial files an older version named): their deletion is not in cleanup.json yet. Until it
+/// is, the job stays in the saved queue, and a start that finds it there cancels it again.
 fn owes_cleanup(job: &Job) -> bool {
-    job.status == JobStatus::Cancelled && job.cancel_requested && job.workspace.is_some()
+    job.status == JobStatus::Cancelled && job.cancel_requested && !PendingCleanup::of(job).is_empty()
 }
 
 /// The queue file's contents: everything not finished. Called by the queue writer with
@@ -504,7 +504,6 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
         if job.cancel_requested && job.status != JobStatus::Completed {
             job.status = JobStatus::Cancelled;
             cleanup.push(PendingCleanup::of(job));
-            job.partial_files.clear();
             continue;
         }
         // Nothing survives a restart mid-download; everything resumes on demand.
@@ -1060,7 +1059,6 @@ pub fn cancel(app: &AppHandle, id: &str) {
                 j.eta = None;
                 j.cancel_requested = true;
                 leftovers = Some(PendingCleanup::of(j));
-                j.partial_files.clear();
             }
         });
         break leftovers;
@@ -1136,11 +1134,14 @@ fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
         |_| add(&mut state.pending_cleanup.lock().unwrap()),
     )
     .map_err(cleanup_save_error)?;
-    let settled = |job: &Job| owes_cleanup(job) && PendingCleanup::of(job).workspace == item.workspace;
+    let settled = |job: &Job| {
+        owes_cleanup(job) && PendingCleanup::of(job).same_files(item) && job.partial_files.iter().all(|file| item.legacy.contains(file))
+    };
     if find_job(app, &item.job_id).is_some_and(|job| settled(&job)) {
         update_job(app, &item.job_id, |job| {
             if settled(job) {
                 job.cancel_requested = false;
+                job.partial_files.clear();
             }
         });
         persist_queue(app);
@@ -1502,7 +1503,6 @@ fn settle_downloads(app: &AppHandle, quit: Quit) {
             {
                 if let Some(item) = discard.remove(&job.id).filter(|item| item == &PendingCleanup::of(job)) {
                     job.status = JobStatus::Cancelled;
-                    job.partial_files.clear();
                     leftovers.push(item);
                 } else {
                     // A persisted Cancel would otherwise let startup cleanup delete an
@@ -2450,7 +2450,6 @@ fn settle_status(app: &AppHandle, id: &str, intent: Intent, outcome: &Outcome) -
                 j.status = JobStatus::Cancelled;
                 j.speed = None;
                 j.eta = None;
-                j.partial_files.clear();
             });
         }
         Intent::None => {
