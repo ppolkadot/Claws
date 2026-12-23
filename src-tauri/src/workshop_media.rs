@@ -314,11 +314,7 @@ async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, 
         command.args(["-f", demuxer]);
     }
     command.arg("-i").arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = owned_process::spawn(&mut command).ok()?;
-    if !on_spawn(Some(child.tree())) {
-        let _ = child.kill().await;
-        return None;
-    }
+    let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
     let stdout = child.stdout.take()?;
     let read = crate::bounded_io::read_capped(stdout, 256 * 1024);
     let (bytes, status) = match tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(read, child.wait()) }).await {
@@ -619,17 +615,15 @@ async fn convert_with_limits(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = owned_process::spawn(&mut command)
-        .map_err(|_| failure("Couldn't start FFmpeg to convert this wallpaper.", String::new()))?;
+    let Some(mut child) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree)))
+        .map_err(|_| failure("Couldn't start FFmpeg to convert this wallpaper.", String::new()))?
+    else {
+        let _ = fs::remove_file(output);
+        return Ok(Outcome::Cancelled);
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(read_tail(stderr, DIAGNOSTIC_BYTES));
-    if !on_spawn(Some(child.tree())) {
-        let _ = child.kill().await;
-        let _ = errors.await;
-        let _ = fs::remove_file(output);
-        return Ok(Outcome::Cancelled);
-    }
     let started = Instant::now();
     let advanced = Mutex::new(started);
     let supervise = async {

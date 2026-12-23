@@ -7,14 +7,22 @@
 //! and Windows ends the job itself once its only handle is gone, however Claws ended.
 //!
 //! The program is created suspended and only runs once it is in its job, so nothing it starts can
-//! be left out; if it cannot be put there, it is ended without having run.
+//! be left out; if it cannot be put there, it is ended without having run. The same goes for one
+//! that was cancelled by then (`spawn_registered`).
+//!
+//! Read a tool's output while waiting for it, never before: what it left running shares its
+//! output and is only ended once the tool has exited, so the output may not end until then.
 //!
 //! Only Claws' own tools belong here. Wallpaper Engine, Steam, the browser and Explorer are the
 //! user's programs: they are started plainly and must outlive Claws.
 use std::{
     io,
     process::{ExitStatus, Output, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -25,19 +33,50 @@ use tokio::{
 /// A handle on everything one operation started. Any copy can stop it; stopping it twice, or
 /// after it has ended, does nothing.
 #[derive(Clone)]
-pub struct ProcessTree(Arc<job::Job>);
+pub struct ProcessTree(Arc<Tree>);
+
+struct Tree {
+    job: job::Job,
+    /// Someone asked for the operation to end.
+    stopped: AtomicBool,
+}
+
+/// Waits for processes that were told to end to be gone, for two seconds at most: only then have
+/// they let go of their files, which the caller goes on to move, delete or give to the next run.
+async fn gone(processes: Vec<job::Member>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while processes.iter().any(job::Member::running) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 impl ProcessTree {
+    fn new(job: job::Job) -> Self {
+        Self(Arc::new(Tree { job, stopped: AtomicBool::new(false) }))
+    }
+
     /// Ends every process of the operation. Does not wait for them to be gone.
     pub fn terminate(&self) {
-        // Cannot be refused for a job Claws created itself; `OwnedChild::kill` still ends the
-        // program directly if it ever is.
-        let _ = self.0.terminate();
+        self.end();
+    }
+
+    /// Whether every process was told to end; if not, that is reported here.
+    fn end(&self) -> bool {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        match self.0.job.terminate() {
+            Ok(()) => true,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::Unsupported {
+                    eprintln!("Claws could not end everything a tool started: {error}");
+                }
+                false
+            }
+        }
     }
 
     #[cfg(all(test, windows))]
     pub fn process_ids(&self) -> Vec<u32> {
-        self.0.process_ids()
+        self.0.job.process_ids().unwrap()
     }
 }
 
@@ -59,16 +98,21 @@ impl OwnedChild {
     /// Waits for the tool itself, then ends anything it left running. Safe to cancel.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait().await;
-        self.tree.terminate();
+        let left = self.tree.0.job.members();
+        self.tree.end();
+        gone(left).await;
         status
     }
 
-    /// Ends the whole tree and waits for the tool itself to be gone.
+    /// Ends the whole tree and waits for it to be gone.
     pub async fn kill(&mut self) -> io::Result<()> {
-        if self.tree.0.terminate().is_err() {
+        let all = self.tree.0.job.members();
+        if !self.tree.end() {
             self.child.start_kill()?;
         }
-        self.child.wait().await.map(drop)
+        let status = self.child.wait().await;
+        gone(all).await;
+        status.map(drop)
     }
 }
 
@@ -80,18 +124,39 @@ impl Drop for OwnedChild {
 
 /// Starts a tool, without a console window, as the root of its own process tree.
 pub fn spawn(command: &mut Command) -> io::Result<OwnedChild> {
-    spawn_with(command, job::Job::assign)
+    spawn_with(command, job::Job::assign, |_| true)?.ok_or_else(|| io::ErrorKind::Interrupted.into())
 }
 
-fn spawn_with(command: &mut Command, assign: impl FnOnce(&job::Job, &Child) -> io::Result<()>) -> io::Result<OwnedChild> {
+/// Like `spawn`, but gives the tree to `register` before the tool runs, so that whoever stops
+/// the operation can reach it from the start. If `register` refuses it (the operation is already
+/// cancelled), the tool is ended without having run, and there is `None`.
+pub fn spawn_registered(command: &mut Command, register: impl FnOnce(ProcessTree) -> bool) -> io::Result<Option<OwnedChild>> {
+    spawn_with(command, job::Job::assign, register)
+}
+
+fn spawn_with(
+    command: &mut Command,
+    assign: impl FnOnce(&job::Job, &Child) -> io::Result<()>,
+    register: impl FnOnce(ProcessTree) -> bool,
+) -> io::Result<Option<OwnedChild>> {
     let job = job::Job::new()?;
     command.kill_on_drop(true);
     let mut child = job::create_suspended(command)?;
-    if let Err(error) = assign(&job, &child).and_then(|()| job::resume(&child)) {
+    if let Err(error) = assign(&job, &child) {
         let _ = child.start_kill();
         return Err(error);
     }
-    Ok(OwnedChild { stdout: child.stdout.take(), stderr: child.stderr.take(), child, tree: ProcessTree(Arc::new(job)) })
+    // From here on, dropping it ends the tool, whether it ran or not.
+    let child = OwnedChild { stdout: child.stdout.take(), stderr: child.stderr.take(), child, tree: ProcessTree::new(job) };
+    if !register(child.tree()) {
+        return Ok(None);
+    }
+    match job::resume(&child.child) {
+        // Stopped after it was registered: the caller sees a tool that was ended, as it would a
+        // moment later.
+        Err(_) if child.tree.0.stopped.load(Ordering::SeqCst) => Ok(Some(child)),
+        resumed => resumed.map(|()| Some(child)),
+    }
 }
 
 /// Runs a tool to its end and returns what it printed, like `Command::output`.
@@ -113,32 +178,41 @@ pub async fn output(command: &mut Command) -> io::Result<Output> {
 mod job {
     use std::{
         io,
+        mem::offset_of,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        time::Duration,
     };
 
     use tokio::process::{Child, Command};
     use windows::{
         core::PCWSTR,
         Win32::{
-            Foundation::{ERROR_NO_MORE_ITEMS, HANDLE, WIN32_ERROR},
+            Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, HANDLE, WAIT_OBJECT_0, WIN32_ERROR},
             System::{
                 Diagnostics::ProcessSnapshotting::{
                     PssCaptureSnapshot, PssFreeSnapshot, PssWalkMarkerCreate, PssWalkMarkerFree, PssWalkSnapshot, HPSS, HPSSWALK, PSS_CAPTURE_THREADS,
                     PSS_THREAD_ENTRY, PSS_WALK_THREADS,
                 },
                 JobObjects::{
-                    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+                    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+                    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
                     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 },
                 Threading::{
-                    GetCurrentProcess, GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+                    GetCurrentProcess, GetProcessIdOfThread, OpenProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+                    CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION,
+                    THREAD_SUSPEND_RESUME,
                 },
             },
         },
     };
 
-    /// Creates the process without letting it run. The command is left as it was, so that a later
-    /// plain start of it is not suspended too.
+    /// The exit code of a tool that Claws ended, the one `taskkill /F` gives.
+    const ENDED: u32 = 1;
+
+    /// Creates the process without letting it run, and without a console window. The command keeps
+    /// only the second of the two flags (and none it may have had before), so that a later plain
+    /// start of it is not suspended too.
     pub fn create_suspended(command: &mut Command) -> io::Result<Child> {
         command.creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0);
         let child = command.spawn();
@@ -149,14 +223,36 @@ mod job {
     /// Lets a process created suspended run. The standard library closes the handle of its first
     /// thread (and offers it on nightly only), so the thread is looked up, among the threads of
     /// this process alone: a walk of every thread on the PC takes tens of milliseconds.
+    ///
+    /// Fails unless the process is exactly as it was created, with one thread, suspended once.
+    /// Anything else means another program had a hand in it, and nobody can say what runs.
     pub fn resume(child: &Child) -> io::Result<()> {
-        let (process, id) = child.raw_handle().zip(child.id()).ok_or(io::ErrorKind::NotFound)?;
-        let threads = Threads::of(HANDLE(process))?;
-        let mut resumed = false;
-        while let Some(thread) = threads.next()? {
-            resumed |= resume_thread(thread, id)?;
+        let id = child.id().ok_or(io::ErrorKind::NotFound)?;
+        let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, only_thread(child)?)?.0) };
+        let thread = HANDLE(thread.as_raw_handle());
+        // The id is from a snapshot: only touch the thread if it still is this process's.
+        if unsafe { GetProcessIdOfThread(thread) } != id {
+            return Err(interfered());
         }
-        if resumed { Ok(()) } else { Err(io::Error::other("the program could not be let run")) }
+        match unsafe { ResumeThread(thread) } {
+            u32::MAX => Err(io::Error::last_os_error()),
+            1 => Ok(()),
+            // 0: it was running already. More: it still is suspended.
+            _ => Err(interfered()),
+        }
+    }
+
+    fn interfered() -> io::Error {
+        io::Error::other("another program interfered with it while it was starting")
+    }
+
+    /// The id of the one thread a new process has.
+    pub(super) fn only_thread(child: &Child) -> io::Result<u32> {
+        let threads = Threads::of(HANDLE(child.raw_handle().ok_or(io::ErrorKind::NotFound)?))?;
+        match (threads.next()?, threads.next()?) {
+            (Some(thread), None) => Ok(thread),
+            _ => Err(interfered()),
+        }
     }
 
     /// A snapshot of one process's threads, and how far it has been read.
@@ -172,16 +268,27 @@ mod job {
             Ok(threads)
         }
 
-        /// The id of the next thread.
+        /// The id of the next thread, read out of plain bytes: the entry has padding, so the
+        /// struct itself may not be lent out as a slice of bytes.
         fn next(&self) -> io::Result<Option<u32>> {
-            let mut entry = PSS_THREAD_ENTRY::default();
-            let buffer = unsafe { std::slice::from_raw_parts_mut((&raw mut entry).cast::<u8>(), size_of::<PSS_THREAD_ENTRY>()) };
-            match WIN32_ERROR(unsafe { PssWalkSnapshot(self.0, PSS_WALK_THREADS, self.1, Some(buffer)) }) {
+            const AT: usize = offset_of!(PSS_THREAD_ENTRY, ThreadId);
+            let mut entry = ThreadEntry([0; size_of::<PSS_THREAD_ENTRY>()]);
+            match WIN32_ERROR(unsafe { PssWalkSnapshot(self.0, PSS_WALK_THREADS, self.1, Some(&mut entry.0)) }) {
                 ERROR_NO_MORE_ITEMS => Ok(None),
-                result => Ok(result.ok().map(|()| Some(entry.ThreadId))?),
+                result => {
+                    result.ok()?;
+                    let id = entry.0[AT..].first_chunk().expect("the id is within the entry");
+                    Ok(Some(u32::from_ne_bytes(*id)))
+                }
             }
         }
     }
+
+    /// Room for one `PSS_THREAD_ENTRY`, aligned as Windows expects it.
+    #[repr(C, align(16))]
+    struct ThreadEntry([u8; size_of::<PSS_THREAD_ENTRY>()]);
+
+    const _: () = assert!(align_of::<ThreadEntry>() >= align_of::<PSS_THREAD_ENTRY>());
 
     impl Drop for Threads {
         fn drop(&mut self) {
@@ -196,17 +303,19 @@ mod job {
         }
     }
 
-    /// Whether the thread was suspended, and now is one step less so.
-    fn resume_thread(id: u32, process: u32) -> io::Result<bool> {
-        let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, id)?.0) };
-        let handle = HANDLE(thread.as_raw_handle());
-        // The id is from a snapshot: only touch the thread if it still is this process's.
-        if unsafe { GetProcessIdOfThread(handle) } != process {
-            return Ok(false);
+    /// A process of a job, known by a handle, so its id cannot come to mean another one.
+    pub struct Member {
+        id: u32,
+        handle: OwnedHandle,
+    }
+
+    impl Member {
+        fn handle(&self) -> HANDLE {
+            HANDLE(self.handle.as_raw_handle())
         }
-        match unsafe { ResumeThread(handle) } {
-            u32::MAX => Err(io::Error::last_os_error()),
-            previous => Ok(previous > 0),
+
+        pub fn running(&self) -> bool {
+            unsafe { WaitForSingleObject(self.handle(), 0) != WAIT_OBJECT_0 }
         }
     }
 
@@ -227,6 +336,11 @@ mod job {
             Ok(job)
         }
 
+        #[cfg(test)]
+        pub fn from_handle(handle: OwnedHandle) -> Self {
+            Self(handle)
+        }
+
         pub(super) fn handle(&self) -> HANDLE {
             HANDLE(self.0.as_raw_handle())
         }
@@ -236,21 +350,62 @@ mod job {
             Ok(unsafe { AssignProcessToJobObject(self.handle(), HANDLE(process)) }?)
         }
 
+        /// Tells every process in the job to end. Should Windows refuse to end them together,
+        /// they are told one by one, which fails if one cannot be.
         pub fn terminate(&self) -> io::Result<()> {
-            // The exit code `taskkill /F` gives, too.
-            Ok(unsafe { TerminateJobObject(self.handle(), 1) }?)
+            let Err(refused) = (unsafe { TerminateJobObject(self.handle(), ENDED) }) else { return Ok(()) };
+            // Kept open, so that none of their ids can come to mean another process.
+            let mut told: Vec<Member> = Vec::new();
+            // Again until all are gone, or for a moment: one may have been starting another.
+            for _ in 0..20 {
+                for member in self.members() {
+                    if told.iter().all(|known| known.id != member.id) && unsafe { TerminateProcess(member.handle(), ENDED) }.is_ok() {
+                        told.push(member);
+                    }
+                }
+                if self.process_ids().is_ok_and(|ids| ids.is_empty()) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            match self.process_ids() {
+                Ok(left) if left.iter().all(|id| told.iter().any(|known| known.id == *id)) => Ok(()),
+                _ => Err(refused.into()),
+            }
         }
 
-        #[cfg(test)]
-        pub fn process_ids(&self) -> Vec<u32> {
-            use windows::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST};
-            // Room for 64 ids after the header; a test tree has a handful.
-            let mut list = [0usize; 66];
+        /// The processes in the job that can be opened. An id may have been given to another
+        /// program since it was listed, so each is only taken if it still is in the job.
+        pub fn members(&self) -> Vec<Member> {
+            let open = |id| {
+                let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+                let member = Member { id, handle: unsafe { OwnedHandle::from_raw_handle(handle.0) } };
+                let mut inside = Default::default();
+                unsafe { IsProcessInJob(member.handle(), Some(self.handle()), &mut inside) }.ok()?;
+                inside.as_bool().then_some(member)
+            };
+            self.process_ids().unwrap_or_default().into_iter().filter_map(open).collect()
+        }
+
+        pub fn process_ids(&self) -> io::Result<Vec<u32>> {
+            // The header takes at most two of these; a tree has a handful of processes.
+            let mut list = vec![0usize; 66];
+            loop {
+                let size = size_of_val(list.as_slice()) as u32;
+                match unsafe { QueryInformationJobObject(Some(self.handle()), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size, None) } {
+                    Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() && list.len() < 1 << 16 => list = vec![0; list.len() * 4],
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+            // SAFETY: the list is larger than the header, aligned for it, initialised, and holds as
+            // many ids behind the header as that says.
             unsafe {
-                QueryInformationJobObject(Some(self.handle()), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size_of_val(&list) as u32, None).unwrap();
                 let header = list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
                 let first = (&raw const (*header).ProcessIdList).cast::<usize>();
-                (0..(*header).NumberOfProcessIdsInList as usize).map(|i| *first.add(i) as u32).collect()
+                Ok((0..(*header).NumberOfProcessIdsInList as usize).map(|i| *first.add(i) as u32).collect())
             }
         }
     }
@@ -284,6 +439,18 @@ mod job {
 
         pub fn terminate(&self) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn members(&self) -> Vec<Member> {
+            Vec::new()
+        }
+    }
+
+    pub struct Member;
+
+    impl Member {
+        pub fn running(&self) -> bool {
+            false
         }
     }
 }
@@ -345,7 +512,7 @@ pub(crate) mod tests {
 
         fn in_job(&self, tree: &ProcessTree) -> bool {
             let mut inside = Default::default();
-            unsafe { IsProcessInJob(self.handle(), Some(tree.0.handle()), &mut inside) }.unwrap();
+            unsafe { IsProcessInJob(self.handle(), Some(tree.0.job.handle()), &mut inside) }.unwrap();
             inside.as_bool()
         }
     }
@@ -488,7 +655,7 @@ pub(crate) mod tests {
         let descendant = reported_child(&mut child).await;
         let status = tokio::time::timeout(SOON, child.wait()).await.expect("the tool ends").unwrap();
         assert!(status.success(), "the tool's own result stands: {status}");
-        assert!(descendant.ends_within(SOON), "what it left running ends with the operation");
+        assert!(!descendant.running(), "what it left running is gone by then");
         sentinel.assert_untouched();
     }
 
@@ -507,10 +674,11 @@ pub(crate) mod tests {
         let (code, _, stderr) = run("fail").await;
         assert_eq!(code, Some(1));
         assert!(stderr.contains("HTTP Error 403"), "{stderr}");
-        // A descendant holding the tool's pipes open does not hold the answer back.
+        // A descendant holding the tool's pipes open does not hold the answer back. The two print
+        // to the same pipe, in no certain order.
         let (code, stdout, _) = run("leave-child").await;
         assert_eq!(code, Some(0));
-        assert!(stdout.starts_with("CHILD|"), "{stdout}");
+        assert!(stdout.lines().any(|line| line.starts_with("CHILD|")), "{stdout}");
     }
 
     #[tokio::test]
@@ -520,13 +688,14 @@ pub(crate) mod tests {
         let mut child = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| {
             std::thread::sleep(Duration::from_millis(700));
             assert!(!place.ran(), "the tool ran before it was in its job");
-            assert!(job.process_ids().is_empty());
+            assert!(job.process_ids()?.is_empty());
             job.assign(child)?;
-            assert_eq!(job.process_ids(), [child.id().unwrap()]);
+            assert_eq!(job.process_ids()?, [child.id().unwrap()]);
             std::thread::sleep(Duration::from_millis(300));
             assert!(!place.ran(), "the tool ran before Claws let it");
             Ok(())
-        })
+        }, |_| true)
+        .unwrap()
         .unwrap();
         assert!(reported_child(&mut child).await.in_job(&child.tree()));
         child.kill().await.unwrap();
@@ -540,11 +709,82 @@ pub(crate) mod tests {
         let refused = spawn_with(&mut command(&tool, &place, "hold-tree"), |_, child| {
             process = Some(Watched::open(child.id().unwrap()));
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        });
+        }, |_| true);
         assert_eq!(refused.err().map(|error| error.kind()), Some(io::ErrorKind::PermissionDenied));
         assert!(process.unwrap().ends_within(SOON), "the program that was refused is still there");
         std::thread::sleep(Duration::from_millis(500));
         assert!(!place.ran(), "the tool ran although it could not be confined");
+    }
+
+    #[tokio::test]
+    async fn a_tool_cancelled_by_the_time_it_is_registered_never_runs() {
+        let tool = tool_or_skip!();
+        let place = Place::new("owned-cancelled");
+        let mut process = None;
+        let refused = spawn_registered(&mut command(&tool, &place, "hold-tree"), |tree| {
+            process = Watched::tree(&tree).pop();
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!place.ran(), "the tool ran before it was registered");
+            false
+        });
+        assert!(refused.unwrap().is_none());
+        assert!(process.unwrap().ends_within(SOON), "the tool that was refused is still there");
+
+        // Stopped by another thread between being registered and let run.
+        let mut child = spawn_registered(&mut command(&tool, &place, "hold-tree"), |tree| tree.end()).unwrap().unwrap();
+        let status = tokio::time::timeout(SOON, child.wait()).await.expect("the tool is gone").unwrap();
+        assert_eq!(status.code(), Some(1));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!place.ran(), "the tool ran although it was stopped");
+    }
+
+    /// Stands in for Windows refusing to end the job as a whole: a handle without that right.
+    #[tokio::test]
+    async fn a_tree_that_cannot_be_ended_as_a_whole_is_ended_one_by_one() {
+        use windows::Win32::{Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS}, System::{JobObjects::TerminateJobObject, Threading::GetCurrentProcess}};
+        const JOB_OBJECT_QUERY: u32 = 4;
+        let tool = tool_or_skip!();
+        let (place, mut sentinel) = (Place::new("owned-one-by-one"), Sentinel::start(&tool));
+        let mut child = spawn(&mut command(&tool, &place, "hold-tree")).unwrap();
+        let descendant = reported_child(&mut child).await;
+        let primary = Watched::open(child.child.id().unwrap());
+        let mut limited = HANDLE::default();
+        let weak = unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, child.tree.0.job.handle(), me, &mut limited, JOB_OBJECT_QUERY, false, DUPLICATE_HANDLE_OPTIONS(0)).unwrap();
+            assert!(TerminateJobObject(limited, 1).is_err());
+            ProcessTree::new(job::Job::from_handle(OwnedHandle::from_raw_handle(limited.0)))
+        };
+        assert!(weak.end());
+        assert!(primary.ends_within(SOON) && descendant.ends_within(SOON));
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        sentinel.assert_untouched();
+    }
+
+    /// Another program can suspend or resume a new process as well.
+    #[tokio::test]
+    async fn a_tool_that_is_not_held_exactly_as_claws_created_it_is_ended() {
+        use windows::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
+        let tool = tool_or_skip!();
+        let place = Place::new("owned-held-twice");
+        let mut process = None;
+        let refused = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| {
+            job.assign(child)?;
+            process = Some(Watched::open(child.id().unwrap()));
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, job::only_thread(child)?)? };
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
+            assert_eq!(unsafe { SuspendThread(HANDLE(thread.as_raw_handle())) }, 1);
+            Ok(())
+        }, |_| true);
+        assert!(refused.is_err(), "a tool that is still suspended was taken for a running one");
+        assert!(process.unwrap().ends_within(SOON), "it is still there");
+        assert!(!place.ran());
+
+        // One that runs already has more threads, or one that was not suspended.
+        let mut child = spawn(&mut command(&tool, &place, "hold-tree")).unwrap();
+        reported_child(&mut child).await;
+        assert!(job::resume(&child.child).is_err());
+        child.kill().await.unwrap();
     }
 
     #[tokio::test]
@@ -586,11 +826,11 @@ pub(crate) mod tests {
     async fn a_launcher_with_a_job_of_its_own_cannot_let_its_child_out() {
         let tool = tool_or_skip!();
         let place = Place::new("owned-nested");
-        let inner = ProcessTree(Arc::new(job::Job::new().unwrap()));
+        let inner = ProcessTree::new(job::Job::new().unwrap());
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-        unsafe { SetInformationJobObject(inner.0.handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) }.unwrap();
-        let mut child = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| job.assign(child).and_then(|()| inner.0.assign(child))).unwrap();
+        unsafe { SetInformationJobObject(inner.0.job.handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32) }.unwrap();
+        let mut child = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| job.assign(child).and_then(|()| inner.0.job.assign(child)), |_| true).unwrap().unwrap();
         let descendant = reported_child(&mut child).await;
         assert!(!descendant.in_job(&inner), "the launcher's job let it go");
         assert!(descendant.in_job(&child.tree()), "it left the operation");

@@ -316,8 +316,7 @@ async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = owned_process::spawn(&mut command).ok()?;
-        if !on_spawn(Some(child.tree())) { let _ = child.kill().await; return None; }
+        let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
         let stdout = child.stdout.take()?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(crate::bounded_io::read_capped(stdout, 256 * 1024), child.wait())
@@ -625,15 +624,13 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = owned_process::spawn(&mut command).map_err(|_| fail("Couldn't start FFmpeg to record this wallpaper.", ""))?;
+    let started = owned_process::spawn_registered(&mut command, |tree| (request.on_spawn)(Some(tree)));
+    let Some(mut child) = started.map_err(|_| fail("Couldn't start FFmpeg to record this wallpaper.", ""))? else {
+        return Ok(Recorded::Cancelled);
+    };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(read_tail(stderr, 16 * 1024));
-    if !(request.on_spawn)(Some(child.tree())) {
-        let _ = child.kill().await;
-        let _ = errors.await;
-        return Ok(Recorded::Cancelled);
-    }
 
     let length = match capture.kind {
         CaptureKind::Video { length, .. } => Some(f64::from(length)),
@@ -836,20 +833,18 @@ pub async fn has_gfxcapture_tracked(
     }
     let mut command = Command::new(ffmpeg);
     command.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let found = if let Ok(mut child) = owned_process::spawn(&mut command) {
-        if !on_spawn(Some(child.tree())) {
-            let _ = child.kill().await;
-            return None;
-        }
+    let found = if let Ok(started) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
+        let mut child = started?;
         let ok = if let Some(stdout) = child.stdout.take() {
             let result = tokio::time::timeout(Duration::from_secs(20), async {
-                let bytes = crate::bounded_io::read_capped(stdout, 512 * 1024).await.ok()?;
-                let status = child.wait().await.ok()?;
-                Some(status.success() && String::from_utf8_lossy(&bytes).contains("gfxcapture"))
+                tokio::try_join!(
+                    async { crate::bounded_io::read_capped(stdout, 512 * 1024).await.map_err(drop) },
+                    async { child.wait().await.map_err(drop) },
+                )
             }).await;
             match result {
-                Ok(Some(found)) => found,
-                Ok(None) | Err(_) => {
+                Ok(Ok((bytes, status))) => status.success() && String::from_utf8_lossy(&bytes).contains("gfxcapture"),
+                Ok(Err(())) | Err(_) => {
                     let _ = child.kill().await;
                     false
                 }
@@ -1240,6 +1235,18 @@ mod tests {
         std::fs::write(&present, "@echo off\r\necho gfxcapture\r\n").unwrap();
         assert_eq!(has_gfxcapture_tracked(&absent, &|_| true, &|| false).await, Some(false));
         assert_eq!(has_gfxcapture_tracked(&present, &|_| true, &|| false).await, Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_capture_check_ends_with_ffmpeg_whatever_it_left_holding_its_output() {
+        let dir = crate::download_tests::temp_dir("gfxcapture-leftover");
+        let tool = dir.join("leaves-a-program.cmd");
+        std::fs::write(&tool, "@echo off\r\necho gfxcapture\r\nstart /b ping -n 40 127.0.0.1\r\n").unwrap();
+        let started = Instant::now();
+        assert_eq!(has_gfxcapture_tracked(&tool, &|_| true, &|| false).await, Some(true));
+        assert!(started.elapsed() < Duration::from_secs(10), "waited for the leftover: {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(dir);
     }
 

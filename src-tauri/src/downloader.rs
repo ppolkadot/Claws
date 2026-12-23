@@ -1513,7 +1513,8 @@ async fn run_prepared(
         .stderr(Stdio::piped());
 
     // Spawned and registered under `running` after checking the shutdown flag under the
-    // same lock, so shutdown either sees this process or it never starts.
+    // same lock, so shutdown either sees this process or it never starts. It is registered
+    // before it runs, and does not run at all if the job was paused or cancelled by then.
     let mut child = {
         let mut running = state.running.lock().unwrap();
         if state.shutting_down.load(Ordering::SeqCst) {
@@ -1526,29 +1527,33 @@ async fn run_prepared(
             });
             return Outcome::failed("");
         }
-        let child = match owned_process::spawn(&mut command) {
-            Ok(child) => child,
-            Err(e) => return Outcome::failed(format!("Could not start yt-dlp: {e}")),
-        };
-        // A retry reuses the entry, keeping any pause or cancel that arrived between
-        // the two attempts.
-        let entry = running.entry(id.to_string()).or_insert(Running {
-            process: None,
-            intent: Intent::None,
-            cleanup: Vec::new(),
-            workspace: None,
+        let started = owned_process::spawn_registered(&mut command, |tree| {
+            // A retry reuses the entry, keeping any pause or cancel that arrived between
+            // the two attempts.
+            let entry = running.entry(id.to_string()).or_insert(Running {
+                process: None,
+                intent: Intent::None,
+                cleanup: Vec::new(),
+                workspace: None,
+            });
+            entry.process = Some(tree);
+            // A pause or cancel may have landed (as a status) before the entry existed.
+            match job_status(app, id) {
+                Some(JobStatus::Paused) => entry.request(Intent::Pause),
+                Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
+                _ => {}
+            }
+            entry.intent == Intent::None
         });
-        entry.process = Some(child.tree());
-        // A pause or cancel may have landed (as a status) before the entry existed.
-        match job_status(app, id) {
-            Some(JobStatus::Paused) => entry.request(Intent::Pause),
-            Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
-            _ => {}
+        if let Ok(Some(child)) = started {
+            child
+        } else {
+            if let Some(entry) = running.get_mut(id) {
+                entry.process = None;
+            }
+            // An empty message: the intent already says what became of the job.
+            return Outcome::failed(started.err().map(|e| format!("Could not start yt-dlp: {e}")).unwrap_or_default());
         }
-        if entry.intent != Intent::None {
-            child.tree().terminate();
-        }
-        child
     };
     if job.options.mode == "transcript" {
         // Only captions are fetched: there are no media bytes to count, so the job shows
@@ -1656,7 +1661,11 @@ async fn run_prepared(
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut budget = Budget::new(job, execution, &workspace.path);
 
-    if let Some(stdout) = child.stdout.take() {
+    // Read while yt-dlp is waited for, not before: whatever it left running shares its output,
+    // and is ended only once yt-dlp itself has exited. What was printed by then is still read.
+    let stdout = child.stdout.take();
+    let reading = async {
+        let Some(stdout) = stdout else { return };
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
         loop {
@@ -1678,9 +1687,8 @@ async fn run_prepared(
                 }
             }
         }
-    }
-
-    let status = child.wait().await;
+    };
+    let ((), status) = tokio::join!(reading, child.wait());
     ledger_ticker.abort();
     ticker_live.store(false, Ordering::SeqCst);
     if let Some(entry) = state.running.lock().unwrap().get_mut(id) {
@@ -2396,6 +2404,26 @@ pub(crate) mod tests {
             process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: Some(workspace.clone()),
         });
         (id, workspace.path)
+    }
+
+    #[test]
+    fn a_download_stopped_before_its_tool_runs_never_runs_it() {
+        let Some(t) = crate::lifecycle_tests::TestApp::new("stopped-before-run") else { return };
+        for (name, intent, status) in [("cancel", Intent::Cancel, JobStatus::Cancelled), ("pause", Intent::Pause, JobStatus::Paused)] {
+            let (id, workspace) = unsettled_cancel(&t, name);
+            // The request arrives between the job being claimed and its tool being started.
+            update_job(t.handle(), &id, |job| job.cancel_requested = intent == Intent::Cancel);
+            t.state().running.lock().unwrap().get_mut(&id).unwrap().intent = intent;
+            let before = t.starts().len();
+            // The fixture never ends by itself for this link, should it be run after all.
+            let (app, job) = (t.handle().clone(), id.clone());
+            let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(15), run_job(app, job)).await });
+            assert_eq!(t.starts().len(), before, "{name}: yt-dlp ran");
+            assert!(ended.is_ok(), "{name}: the job did not end");
+            assert_eq!(find_job(t.handle(), &id).unwrap().status, status);
+            assert_eq!(workspace.exists(), intent == Intent::Pause, "{name}: a pause keeps the partial files, a cancel does not");
+            assert!(!t.state().running.lock().unwrap().contains_key(&id));
+        }
     }
 
     #[test]

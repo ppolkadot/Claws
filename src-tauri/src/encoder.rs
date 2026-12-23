@@ -169,11 +169,11 @@ pub async fn pick_tested(
         args.extend(["-f", "null", "-"].map(str::to_string));
         let mut command = Command::new(ffmpeg);
         command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let Ok(mut child) = owned_process::spawn(&mut command) else { continue };
-        if !on_spawn(Some(child.tree())) {
-            let _ = child.kill().await;
-            return None;
-        }
+        let mut child = match owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
+            Ok(Some(child)) => child,
+            Ok(None) => return None,
+            Err(_) => continue,
+        };
         let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
         if result.is_err() {
             let _ = child.kill().await;
@@ -219,11 +219,11 @@ pub async fn available_tracked(
         }
         let mut command = Command::new(ffmpeg);
         command.args(probe_args(encoder)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let Ok(mut child) = owned_process::spawn(&mut command) else { continue };
-        if !on_spawn(Some(child.tree())) {
-            let _ = child.kill().await;
-            return None;
-        }
+        let mut child = match owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
+            Ok(Some(child)) => child,
+            Ok(None) => return None,
+            Err(_) => continue,
+        };
         let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
         if result.is_err() {
             let _ = child.kill().await;

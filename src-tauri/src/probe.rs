@@ -399,18 +399,21 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Registered under `probes` after checking the shutdown flag under the same lock.
+    // Registered under `probes` after checking the shutdown flag under the same lock, and
+    // before it runs.
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut child = {
-        let mut probes = state.probes.lock().unwrap();
-        if state.shutting_down.load(Ordering::SeqCst) {
-            return Err(AppError::msg("Claws is closing."));
-        }
-        let child = owned_process::spawn(&mut command)?;
-        probes.insert(id, child.tree());
-        child
-    };
     let _slot = ProbeSlot { state: &state, id };
+    let started = {
+        let mut probes = state.probes.lock().unwrap();
+        let open = !state.shutting_down.load(Ordering::SeqCst);
+        owned_process::spawn_registered(&mut command, |tree| {
+            probes.insert(id, tree);
+            open
+        })
+    };
+    let Some(mut child) = started? else {
+        return Err(AppError::msg("Claws is closing."));
+    };
 
     // The metadata is capped and only the end of the error output is kept, so neither an
     // enormous answer nor a noisy failure can grow memory without bound.
@@ -429,17 +432,18 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
         }
     });
     let finished = tokio::time::timeout(PROBE_TIMEOUT, async {
-        // An oversized answer ends the read early; the process must then be stopped,
-        // because nothing drains its output any more.
-        let stdout = stdout.await.unwrap_or_else(|_| Ok(Vec::new()));
-        if stdout.is_err() {
-            return Err(());
-        }
-        Ok((stdout, child.wait().await))
+        // Read and waited for together: whatever yt-dlp left running shares its output, and is
+        // ended only once yt-dlp itself has exited.
+        tokio::try_join!(
+            // An oversized answer ends the read early; the process must then be stopped,
+            // because nothing drains its output any more.
+            async { stdout.await.unwrap_or_else(|_| Ok(Vec::new())).map_err(drop) },
+            async { Ok(child.wait().await) },
+        )
     })
     .await;
     let (stdout, status) = match finished {
-        Ok(Ok((stdout, status))) => (stdout.unwrap_or_default(), status?),
+        Ok(Ok((stdout, status))) => (stdout, status?),
         Ok(Err(())) => {
             let _ = child.kill().await;
             return Err(AppError::msg(format!(

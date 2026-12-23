@@ -28,7 +28,10 @@
 //! hold  says HELD, then waits until `fixture-release` exists in `-P`, a minute at most, so that
 //!       nothing outlives a failed test for long
 //! hold-tree    starts a `hold` as a child, names it on a CHILD line, then does the same itself
+//! hold-file    like hold, and it keeps `<name>.held` in `-P` open without sharing it
 //! leave-child  starts a `hold` that shares its output, names it on a CHILD line and exits 0
+//! ok-leave-child    like ok-fast, and it leaves a `hold-file` that shares its output
+//! fail-leave-child  like fail, and it leaves the same
 //!
 //! Transcript runs (`--skip-download` with `--write-subs` or `--write-auto-subs`):
 //! captions        writes `<name>.<lang>.vtt` (rolling captions for automatic ones) and
@@ -40,6 +43,27 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Starts this tool again, and leaves it running when this one ends: the tests check what
+/// becomes of it. It shares this one's output unless `quiet`.
+fn start_child(dir: &std::path::Path, scenario: &str, name: &str, quiet: bool) -> u32 {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["-P", &dir.to_string_lossy(), "--scenario", scenario, "--name", &format!("{name}-child")]);
+    if quiet {
+        child.stdout(std::process::Stdio::null());
+    }
+    #[allow(clippy::zombie_processes)]
+    let child = child.spawn().expect("cannot start the child");
+    child.id()
+}
+
+/// Until the child holds its file, so that it is really there when this tool ends.
+fn wait_for_held(dir: &std::path::Path, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !dir.join(format!("{name}-child.held")).exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -133,7 +157,7 @@ fn main() {
     };
 
     match scenario.as_str() {
-        "ok" | "merge-hold" | "ok-fast" | "ok-subs" | "ok-preconvert" | "late-progress" => {
+        "ok" | "merge-hold" | "ok-fast" | "ok-subs" | "ok-preconvert" | "late-progress" | "ok-leave-child" => {
             writeln!(out, "CLAWSFMT|137|{bytes}|NA|140|{}|NA|137+140|NA|NA", bytes / 10).unwrap();
             if scenario == "ok-preconvert" {
                 // A postprocessor that yt-dlp runs before the download (a subtitle
@@ -166,7 +190,7 @@ fn main() {
                 while !release.as_ref().is_some_and(|r| r.exists()) && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-            } else if scenario != "ok-fast" && scenario != "ok-subs" {
+            } else if !matches!(scenario.as_str(), "ok-fast" | "ok-subs" | "ok-leave-child") {
                 std::thread::sleep(Duration::from_millis(1500));
             }
             let merged = dir.join(format!("{name}.{merged_ext}"));
@@ -181,12 +205,20 @@ fixture {lang}
 ")).unwrap();
                 }
             }
+            if scenario == "ok-leave-child" {
+                start_child(&dir, "hold-file", &name, false);
+                wait_for_held(&dir, &name);
+            }
             eprintln!("CLAWSPP|finished|Merger");
             writeln!(out, "CLAWSDONE|{}", merged.display()).unwrap();
         }
-        "fail" => {
+        "fail" | "fail-leave-child" => {
             writeln!(out, "CLAWSFMT|18|{bytes}|NA|NA|NA|NA|18|{bytes}|NA").unwrap();
             stream(&mut out, "18", "mp4", bytes, Some(bytes / 2));
+            if scenario == "fail-leave-child" {
+                start_child(&dir, "hold-file", &name, false);
+                wait_for_held(&dir, &name);
+            }
             eprintln!("ERROR: fixture: unable to download video data: HTTP Error 403: Forbidden");
             std::process::exit(1);
         }
@@ -211,18 +243,15 @@ fixture {lang}
                 std::thread::sleep(Duration::from_secs(3600));
             }
         }
-        "hold" | "hold-tree" | "leave-child" => {
-            if scenario != "hold" {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child.args(["-P", &dir.to_string_lossy(), "--scenario", "hold", "--name", &format!("{name}-child")]);
-                if scenario == "hold-tree" {
-                    child.stdout(std::process::Stdio::null());
-                }
-                // Intentionally left alive: the tests check what becomes of it.
-                #[allow(clippy::zombie_processes)]
-                let child = child.spawn().expect("cannot start the child");
-                writeln!(out, "CHILD|{}", child.id()).unwrap();
+        "hold" | "hold-file" | "hold-tree" | "leave-child" => {
+            if scenario == "hold-tree" || scenario == "leave-child" {
+                writeln!(out, "CHILD|{}", start_child(&dir, "hold", &name, scenario == "hold-tree")).unwrap();
             }
+            #[cfg(windows)]
+            let _held = (scenario == "hold-file").then(|| {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(dir.join(format!("{name}.held"))).expect("cannot hold the file")
+            });
             writeln!(out, "HELD").unwrap();
             out.flush().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(60);

@@ -2356,3 +2356,53 @@ fn adding_a_download_does_not_wait_for_its_link_to_be_cached() {
         wait_until("the link to be cached", || crate::links::lookup(t.handle(), link).is_some_and(|saved| saved.result.title == "Looked up"));
     }
 }
+
+/// Far sooner than the leftover would end by itself, which takes a minute.
+#[cfg(windows)]
+const WITHOUT_THE_LEFTOVER: Duration = Duration::from_secs(15);
+
+#[cfg(windows)]
+#[test]
+fn a_download_ends_with_its_tool_whatever_the_tool_left_holding_its_output() {
+    let Some(t) = TestApp::new("leftover-download") else { return };
+    let mut sentinel = Sentinel::start(&fixture_tool().unwrap());
+    let started = Instant::now();
+    let id = t.enqueue("https://fixture.invalid/ok-leave-child/leftover");
+    let job = t.wait_job(&id, |j| matches!(j.status, JobStatus::Completed | JobStatus::Failed), "the download to settle");
+    assert!(started.elapsed() < WITHOUT_THE_LEFTOVER, "waited for the leftover: {:?}", started.elapsed());
+    // Its last lines were still in the pipe when it ended.
+    assert_eq!((job.status, job.error), (JobStatus::Completed, None));
+    assert_eq!(std::fs::read(t.out.join("leftover.mp4")).unwrap(), b"merged");
+    assert_eq!(library_entries(&t, &id), 1);
+    // The leftover held a file in the work folder.
+    let work = t.out.join(crate::download_files::WORK_DIR);
+    wait_until("the work folder to go", || !work.exists() || crate::download_tests::names(&work).is_empty());
+
+    let started = Instant::now();
+    let id = t.enqueue("https://fixture.invalid/fail-leave-child/leftover-failed");
+    let job = t.wait_job(&id, |j| j.status == JobStatus::Failed, "the failure");
+    assert!(started.elapsed() < WITHOUT_THE_LEFTOVER, "waited for the leftover: {:?}", started.elapsed());
+    assert!(job.error.as_deref().is_some_and(|error| error.contains("HTTP Error 403")), "{:?}", job.error);
+    sentinel.assert_untouched();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lookup_ends_with_its_tool_whatever_the_tool_left_holding_its_output() {
+    let Some(t) = TestApp::new("leftover-lookup") else { return };
+    let mut sentinel = Sentinel::start(&fixture_tool().unwrap());
+    let ytdlp = t.dir.join("bin").join("yt-dlp").join("yt-dlp.exe");
+    let look_up = |scenario: &str| {
+        let args = ["-P", &t.out.join("work").join(scenario).to_string_lossy(), "--scenario", scenario].map(str::to_string);
+        let started = Instant::now();
+        let answer = tauri::async_runtime::block_on(crate::probe::run_lookup(t.handle(), &ytdlp, &args));
+        assert!(started.elapsed() < WITHOUT_THE_LEFTOVER, "{scenario} waited for the leftover: {:?}", started.elapsed());
+        assert!(t.state().probes.lock().unwrap().is_empty());
+        answer
+    };
+    let answer = String::from_utf8(look_up("ok-leave-child").unwrap()).unwrap();
+    assert!(answer.starts_with("CLAWSFMT|") && answer.contains("CLAWSDONE|"), "{answer}");
+    let error = look_up("fail-leave-child").unwrap_err().to_string();
+    assert!(error.contains("HTTP Error 403"), "{error}");
+    sentinel.assert_untouched();
+}
