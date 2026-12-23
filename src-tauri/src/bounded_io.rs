@@ -139,24 +139,18 @@ mod tests {
     fn an_oversized_answer_stops_reading_and_the_process_can_be_ended() {
         rt().block_on(async {
             // A child writing 64 MiB, far past a 1 MiB cap: it blocks once nobody reads.
-            let Ok(mut child) = tokio::process::Command::new("python")
-                .args(["-c", "import sys; sys.stdout.buffer.write(b'x' * (64 << 20))"])
-                .stdout(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-            else {
+            let mut python = tokio::process::Command::new("python");
+            python.args(["-c", "import sys; sys.stdout.buffer.write(b'x' * (64 << 20))"]).stdout(std::process::Stdio::piped());
+            let Ok(mut child) = crate::owned_process::spawn(&mut python) else {
                 eprintln!("skipped: needs Python");
                 return;
             };
             let started = std::time::Instant::now();
             let read = read_capped(child.stdout.take().unwrap(), 1024 * 1024).await;
             assert!(read.is_err(), "the cap must trip");
-            if let Some(pid) = child.id() {
-                crate::downloader::kill_tree(pid, true);
-            }
-            // Generous: on a loaded CI runner, starting Python and taskkill can each take seconds.
+            // Generous: on a loaded CI runner, starting Python can take seconds.
             let limit = std::time::Duration::from_secs(60);
-            let _ = tokio::time::timeout(limit, child.wait()).await.expect("the process must end");
+            tokio::time::timeout(limit, child.kill()).await.expect("the process must end").unwrap();
             assert!(started.elapsed() < limit, "took {:?}", started.elapsed());
         });
     }

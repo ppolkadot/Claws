@@ -18,9 +18,9 @@ use tokio::process::Command;
 use crate::{
     bounded_io::read_tail,
     download_files::is_link,
-    downloader::kill_tree,
     encoder::Encoder,
     export_progress::{FfmpegProgress, ProgressParser},
+    owned_process::{self, ProcessTree},
 };
 
 /// Largest `project.json` Claws reads. Real ones are a few kilobytes.
@@ -299,11 +299,11 @@ pub async fn probe_file(ffprobe: &Path, file: &Path) -> Option<Probe> {
     run_probe(ffprobe, file, None, &|_| true).await
 }
 
-pub async fn probe_file_tracked(ffprobe: &Path, file: &Path, on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync)) -> Option<Probe> {
+pub async fn probe_file_tracked(ffprobe: &Path, file: &Path, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<Probe> {
     run_probe(ffprobe, file, None, on_spawn).await
 }
 
-async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync)) -> Option<Probe> {
+async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<Probe> {
     let mut command = Command::new(ffprobe);
     command.args(["-v", "error", "-hide_banner", "-of", "json", "-protocol_whitelist", "file"]);
     command.args([
@@ -313,13 +313,9 @@ async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, 
     if let Some(demuxer) = demuxer {
         command.args(["-f", demuxer]);
     }
-    command.arg("-i").arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().ok()?;
-    let pid = child.id();
-    if !on_spawn(pid) {
-        if let Some(pid) = pid { kill_tree(pid, true); }
+    command.arg("-i").arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = owned_process::spawn(&mut command).ok()?;
+    if !on_spawn(Some(child.tree())) {
         let _ = child.kill().await;
         return None;
     }
@@ -328,7 +324,6 @@ async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, 
     let (bytes, status) = match tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(read, child.wait()) }).await {
         Ok((Ok(bytes), Ok(status))) => (bytes, status),
         _ => {
-            if let Some(pid) = pid { kill_tree(pid, true); }
             let _ = child.kill().await;
             on_spawn(None);
             return None;
@@ -344,11 +339,11 @@ pub async fn probe_cached(ffprobe: &Path, video: &VideoProject) -> Option<Probe>
     probe_cached_tracked(ffprobe, video, &|_| true).await
 }
 
-/// Same as `probe_cached`, but registers the ffprobe PID while it runs.
+/// Same as `probe_cached`, but registers the ffprobe process while it runs.
 pub async fn probe_cached_tracked(
     ffprobe: &Path,
     video: &VideoProject,
-    on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync),
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
 ) -> Option<Probe> {
     use std::{collections::HashMap, sync::OnceLock};
     type Key = (PathBuf, u64, u64);
@@ -593,7 +588,7 @@ pub async fn convert(
     input: &Path,
     output: &Path,
     plan: &ConvertPlan,
-    on_spawn: impl FnMut(Option<u32>) -> bool,
+    on_spawn: impl FnMut(Option<ProcessTree>) -> bool,
     cancelled: &(dyn Fn() -> bool + Sync),
     on_progress: &(dyn Fn(&FfmpegProgress) + Sync),
 ) -> Result<Outcome, Failure> {
@@ -608,7 +603,7 @@ async fn convert_with_limits(
     input: &Path,
     output: &Path,
     plan: &ConvertPlan,
-    mut on_spawn: impl FnMut(Option<u32>) -> bool,
+    mut on_spawn: impl FnMut(Option<ProcessTree>) -> bool,
     cancelled: &(dyn Fn() -> bool + Sync),
     on_progress: &(dyn Fn(&FfmpegProgress) + Sync),
     stall_limit: Duration,
@@ -623,21 +618,13 @@ async fn convert_with_limits(
         .args(export_args(input, output, plan))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = owned_process::spawn(&mut command)
         .map_err(|_| failure("Couldn't start FFmpeg to convert this wallpaper.", String::new()))?;
-    let pid = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(read_tail(stderr, DIAGNOSTIC_BYTES));
-    if !on_spawn(pid) {
-        if let Some(pid) = pid {
-            kill_tree(pid, true);
-        }
+    if !on_spawn(Some(child.tree())) {
         let _ = child.kill().await;
         let _ = errors.await;
         let _ = fs::remove_file(output);
@@ -652,9 +639,6 @@ async fn convert_with_limits(
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {
                     if advanced.lock().unwrap().elapsed() > stall_limit || started.elapsed() > convert_limit {
                         // Stop FFmpeg here, so that its output ends and the reader can finish.
-                        if let Some(pid) = pid {
-                            kill_tree(pid, true);
-                        }
                         let _ = child.kill().await;
                         return Err(());
                     }
@@ -1042,10 +1026,10 @@ mod tests {
             &source,
             &output,
             &ConvertPlan::basic(MediaFormat::Mp4),
-            |pid| {
+            |process| {
                 at_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Some(pid) = pid {
-                    kill_tree(pid, true);
+                if let Some(process) = process {
+                    process.terminate();
                 }
                 true
             },
@@ -1258,10 +1242,10 @@ mod tests {
         let Some(tools) = crate::download_tests::ffmpeg_dir() else { return };
         let ffprobe = tools.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX));
         let events = Mutex::new(Vec::new());
-        let _ = probe_file_tracked(&ffprobe, Path::new("missing-recording"), &|pid| { events.lock().unwrap().push(pid); true }).await;
+        let _ = probe_file_tracked(&ffprobe, Path::new("missing-recording"), &|process| { events.lock().unwrap().push(process.is_some()); true }).await;
         let events = events.lock().unwrap();
-        assert!(events.first().is_some_and(Option::is_some));
-        assert_eq!(events.last(), Some(&None));
+        assert_eq!(events.first(), Some(&true));
+        assert_eq!(events.last(), Some(&false));
     }
 
     // ----- live: copy and convert the owner's kinds of file -----

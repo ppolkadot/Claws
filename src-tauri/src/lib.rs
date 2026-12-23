@@ -21,6 +21,7 @@ mod leftovers;
 #[cfg(test)]
 mod lifecycle_tests;
 mod links;
+mod owned_process;
 mod probe;
 mod queue_writer;
 mod scene_pkg;

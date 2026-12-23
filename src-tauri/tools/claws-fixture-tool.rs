@@ -5,7 +5,7 @@
 //! CLAWSPP, CLAWSDONE), writes its files under `-P <dir>`, and can hold a child process
 //! open so process-tree shutdown can be tested.
 //!
-//!   claws-fixture-tool -P <dir> [--scenario ok|fail|hang|tree] [--bytes N] [--name clip]
+//!   claws-fixture-tool -P <dir> [--scenario ok|fail|hang|hold-tree] [--bytes N] [--name clip]
 //!
 //! When Claws itself runs it as yt-dlp, the scenario and name come from the job's link,
 //! `https://fixture.invalid/<scenario>[/<name>[/<planned bytes>[/<merged extension>]]]`. Literal
@@ -25,7 +25,10 @@
 //! fail  one stream that stops halfway with an ERROR line; exit 1
 //! fail-preconvert  a pre-download postprocessor, then a stream that stops with a network error
 //! hang  starts a stream and then waits forever (for pause/cancel tests)
-//! tree  like hang, but first starts a copy of itself as a child, which also waits
+//! hold  says HELD, then waits until `fixture-release` exists in `-P`, a minute at most, so that
+//!       nothing outlives a failed test for long
+//! hold-tree    starts a `hold` as a child, names it on a CHILD line, then does the same itself
+//! leave-child  starts a `hold` that shares its output, names it on a CHILD line and exits 0
 //!
 //! Transcript runs (`--skip-download` with `--write-subs` or `--write-auto-subs`):
 //! captions        writes `<name>.<lang>.vtt` (rolling captions for automatic ones) and
@@ -195,17 +198,7 @@ fixture {lang}
             eprintln!("ERROR: fixture: unable to download video data: The read operation timed out");
             std::process::exit(1);
         }
-        "hang" | "tree" => {
-            if scenario == "tree" {
-                // Intentionally left alive: the test verifies whole-tree termination.
-                #[allow(clippy::zombie_processes)]
-                let child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["-P", &dir.to_string_lossy(), "--scenario", "hang", "--name", &format!("{name}-child")])
-                    .stdout(std::process::Stdio::null())
-                    .spawn()
-                    .expect("cannot start the child");
-                writeln!(out, "CHILD|{}", child.id()).unwrap();
-            }
+        "hang" => {
             writeln!(out, "CLAWSFMT|18|{bytes}|NA|NA|NA|NA|18|{bytes}|NA").unwrap();
             // Resumes like yt-dlp: an existing partial file is continued, not replaced.
             let part = dir.join(format!("{name}.f18.mp4.part"));
@@ -216,6 +209,25 @@ fixture {lang}
             out.flush().unwrap();
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        "hold" | "hold-tree" | "leave-child" => {
+            if scenario != "hold" {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["-P", &dir.to_string_lossy(), "--scenario", "hold", "--name", &format!("{name}-child")]);
+                if scenario == "hold-tree" {
+                    child.stdout(std::process::Stdio::null());
+                }
+                // Intentionally left alive: the tests check what becomes of it.
+                #[allow(clippy::zombie_processes)]
+                let child = child.spawn().expect("cannot start the child");
+                writeln!(out, "CHILD|{}", child.id()).unwrap();
+            }
+            writeln!(out, "HELD").unwrap();
+            out.flush().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while scenario != "leave-child" && !dir.join("fixture-release").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
         "captions" | "captions-hang" | "captions-empty" | "captions-none" => {

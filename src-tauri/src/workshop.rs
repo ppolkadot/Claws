@@ -17,10 +17,10 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     disk_budget,
     download_files::{is_link, move_no_replace},
-    downloader::kill_tree,
     encoder::{self, Encoder},
     error::{AppError, Result},
     export_progress::{self, Stage, StageTime, Tracker, Unit},
+    owned_process::ProcessTree,
     state::AppState,
     scene_pkg,
     steam::{library_folders, library_project, locate_item, steam_root, ItemState},
@@ -59,13 +59,23 @@ pub fn http_client() -> reqwest::Client {
 pub struct Run {
     pub active: bool,
     pub cancelled: bool,
-    /// The process id while FFmpeg runs.
-    pub pid: Option<u32>,
+    /// FFmpeg or ffprobe, while one runs.
+    pub process: Option<ProcessTree>,
     pub partial: Option<PathBuf>,
     space: Option<ExportDiskClaim>,
     /// The Wallpaper Engine window a recording has open (its program and title), so a shutdown
     /// can close it.
     pub window: Option<(PathBuf, String)>,
+}
+
+impl Run {
+    /// Cancels the export and stops the tool it runs, if any.
+    fn stop(&mut self) {
+        self.cancelled = true;
+        if let Some(process) = &self.process {
+            process.terminate();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -556,16 +566,9 @@ pub fn wait_for_export_cleanup(state: &AppState) {
 
 #[tauri::command]
 pub fn cancel_wallpaper_download(state: State<'_, AppState>) {
-    let pid = {
-        let mut run = state.workshop.lock().unwrap();
-        if !run.active {
-            return;
-        }
-        run.cancelled = true;
-        run.pid
-    };
-    if let Some(pid) = pid {
-        kill_tree(pid, false);
+    let mut run = state.workshop.lock().unwrap();
+    if run.active {
+        run.stop();
     }
 }
 
@@ -584,26 +587,23 @@ fn start_recording_window(
     Ok(true)
 }
 
-/// For shutdown: the FFmpeg process to stop, if one runs.
-pub fn stop_for_shutdown(state: &AppState) -> Option<u32> {
-    let mut run = state.workshop.lock().unwrap();
-    run.cancelled = true;
-    run.pid
+pub fn stop_for_shutdown(state: &AppState) {
+    state.workshop.lock().unwrap().stop();
 }
 
 fn is_cancelled(state: &AppState) -> bool {
     state.workshop.lock().unwrap().cancelled || state.shutting_down.load(Ordering::SeqCst)
 }
 
-fn track_pid(state: &AppState, pid: Option<u32>) -> bool {
+fn track_process(state: &AppState, process: Option<ProcessTree>) -> bool {
     let mut current = state.workshop.lock().unwrap();
-    if pid.is_none() {
-        current.pid = None;
+    if process.is_none() {
+        current.process = None;
         true
     } else if current.cancelled || state.shutting_down.load(Ordering::SeqCst) {
         false
     } else {
-        current.pid = pid;
+        current.process = process;
         true
     }
 }
@@ -1063,7 +1063,7 @@ async fn record_media(
     const NO_FFMPEG: &str = "Recording a wallpaper needs FFmpeg. Install it in Settings, then try again.";
     let (id, title) = item;
     let cancelled = || is_cancelled(state);
-    let on_spawn = |pid| track_pid(state, pid);
+    let on_spawn = |process| track_process(state, process);
     if cancelled() {
         return Ok(SaveResult::Cancelled);
     }
@@ -1155,7 +1155,7 @@ async fn record_media(
         open: &|title, args| start_recording_window(&state.workshop, &state.shutting_down, &engine.exe, title, || workshop_record::engine_command(&engine.exe, args)),
     };
     let recorded = workshop_record::record(&request).await;
-    state.workshop.lock().unwrap().pid = None;
+    state.workshop.lock().unwrap().process = None;
     let (repeated, motion_inconclusive) = match recorded {
         Ok(workshop_record::Recorded::Done { repeated_percent, motion_inconclusive }) => (repeated_percent, motion_inconclusive),
         Ok(workshop_record::Recorded::Cancelled) => return Ok(SaveResult::Cancelled),
@@ -1221,7 +1221,7 @@ const LOW_SPACE: &str = "The drive is almost full, so Claws stopped and removed 
 async fn pick_conversion_encoder(
     ffmpeg: &Path,
     height: u32,
-    on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync),
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Encoder> {
     if cancelled() {
@@ -1254,7 +1254,7 @@ async fn convert_media(
 
     let (id, title) = item;
     let cancelled = || is_cancelled(state);
-    let on_spawn = |pid| track_pid(state, pid);
+    let on_spawn = |process| track_process(state, process);
     if cancelled() {
         return Ok(SaveResult::Cancelled);
     }
@@ -1361,14 +1361,7 @@ async fn convert_media(
             *last = Instant::now();
             if low_on_space(state, output) {
                 low.store(true, Ordering::SeqCst);
-                let pid = {
-                    let mut run = state.workshop.lock().unwrap();
-                    run.cancelled = true;
-                    run.pid
-                };
-                if let Some(pid) = pid {
-                    kill_tree(pid, false);
-                }
+                state.workshop.lock().unwrap().stop();
             }
         }
     };
@@ -1382,7 +1375,7 @@ async fn convert_media(
         &on_progress,
     )
     .await;
-    state.workshop.lock().unwrap().pid = None;
+    state.workshop.lock().unwrap().process = None;
     match converted {
         Ok(workshop_media::Outcome::Cancelled) => {
             let _ = fs::remove_file(&partial);
@@ -2489,15 +2482,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn stops_a_long_running_process_tree() {
-        let mut child = Command::new("cmd")
-            .args(["/c", "ping", "-n", "60", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
+        let mut child = crate::owned_process::spawn(Command::new("cmd").args(["/c", "ping", "-n", "60", "127.0.0.1"]).stdout(Stdio::null())).unwrap();
         let started = Instant::now();
-        kill_tree(pid, true);
+        child.tree().terminate();
         let status = timeout(Duration::from_secs(10), child.wait()).await.expect("stopped").unwrap();
         assert!(!status.success());
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -2522,72 +2509,78 @@ mod tests {
             fs::write(script, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
         }
 
-        // 1. has_gfxcapture_tracked registers PID, gets killed promptly on cancel, and does not cache false.
+        // 1. has_gfxcapture_tracked registers its process, gets killed promptly on cancel, and does not cache false.
         let _guard = RunGuard::begin(&state).await.unwrap();
         let app_for_task = app.handle().clone();
         let gfx_path = gfx_probe.clone();
         let task = tokio::spawn(async move {
             let state = app_for_task.state::<AppState>();
-            workshop_record::has_gfxcapture_tracked(&gfx_path, &|pid| track_pid(&state, pid), &|| is_cancelled(&state)).await
+            workshop_record::has_gfxcapture_tracked(&gfx_path, &|process| track_process(&state, process), &|| is_cancelled(&state)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().pid.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().pid.is_some(), "gfxcapture probe PID must be registered");
+        assert!(state.workshop.lock().unwrap().process.is_some(), "gfxcapture probe process must be registered");
+        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("gfxcapture probe stopped promptly").unwrap();
         assert_eq!(res, None);
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
-        assert!(state.workshop.lock().unwrap().pid.is_none());
+        crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
+        assert!(state.workshop.lock().unwrap().process.is_none());
         drop(_guard);
 
         // Replace with a fast script outputting gfxcapture: proves the cancelled run did not poison the cache.
         fs::write(&gfx_probe, "@echo off\r\necho gfxcapture\r\n").unwrap();
         assert!(workshop_record::has_gfxcapture(&gfx_probe).await);
 
-        // 2. encoder::available_tracked registers PID, stops on cancel without waiting through all encoders.
+        // 2. encoder::available_tracked registers its process, stops on cancel without waiting through all encoders.
         let _guard = RunGuard::begin(&state).await.unwrap();
         let app_for_task = app.handle().clone();
         let enc_path = enc_probe.clone();
         let task = tokio::spawn(async move {
             let state = app_for_task.state::<AppState>();
-            encoder::available_tracked(&enc_path, &|pid| track_pid(&state, pid), &|| is_cancelled(&state)).await
+            encoder::available_tracked(&enc_path, &|process| track_process(&state, process), &|| is_cancelled(&state)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().pid.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().pid.is_some(), "encoder probe PID must be registered");
+        assert!(state.workshop.lock().unwrap().process.is_some(), "encoder probe process must be registered");
+        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("encoder probe stopped promptly").unwrap();
         assert_eq!(res, None);
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
-        assert!(state.workshop.lock().unwrap().pid.is_none());
+        crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
+        assert!(state.workshop.lock().unwrap().process.is_none());
         drop(_guard);
 
-        // 3. probe_cached_tracked registers PID and kills child promptly on cancel.
+        // 3. probe_cached_tracked registers its process and kills child promptly on cancel.
         let _guard = RunGuard::begin(&state).await.unwrap();
         let app_for_task = app.handle().clone();
         let probe_path = media_probe.clone();
         let video = workshop_media::VideoProject { path: video_file, bytes: 14 };
         let task = tokio::spawn(async move {
             let state = app_for_task.state::<AppState>();
-            workshop_media::probe_cached_tracked(&probe_path, &video, &|pid| track_pid(&state, pid)).await
+            workshop_media::probe_cached_tracked(&probe_path, &video, &|process| track_process(&state, process)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().pid.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().pid.is_some(), "ffprobe PID must be registered");
+        assert!(state.workshop.lock().unwrap().process.is_some(), "ffprobe process must be registered");
+        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("ffprobe stopped promptly").unwrap();
         assert_eq!(res, None);
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
-        assert!(state.workshop.lock().unwrap().pid.is_none());
+        crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
+        assert!(state.workshop.lock().unwrap().process.is_none());
         drop(_guard);
 
         let _ = fs::remove_dir_all(dir);
@@ -2609,7 +2602,7 @@ mod tests {
         let tracker = Tracker::new("test", |_| {});
         let partial = dir.join("recording.partial");
         let cancelled = || is_cancelled(&state);
-        let on_spawn = |pid| track_pid(&state, pid);
+        let on_spawn = |process| track_process(&state, process);
         let low_space = || false;
         let announce = |window: Option<&str>| {
             state.workshop.lock().unwrap().window = window.map(|title| (engine.exe.clone(), title.to_string()));

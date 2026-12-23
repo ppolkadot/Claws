@@ -16,6 +16,7 @@ use crate::download_files::{self, Publication, WorkspaceRef};
 use crate::download_policy::{self, FailureKind, JobExecution, Source, SponsorBlock, VideoPreset, SPONSORBLOCK_CATEGORIES};
 use crate::error::{notify, AppError, Result};
 use crate::history;
+use crate::owned_process::{self, ProcessTree};
 use crate::queue_writer::{QueueSnapshot, QUEUE_SCHEMA};
 use crate::transcript::{self, TranscriptFormat};
 use crate::transfer_progress::TransferProgress;
@@ -331,8 +332,8 @@ pub enum Intent {
 /// A job whose yt-dlp process exists. The entry stays until `finish` has settled the
 /// job, so pause, cancel and resume never see a half-finished state.
 pub struct Running {
-    /// `None` once the process has exited, so a late kill never hits a reused pid.
-    pub(crate) pid: Option<u32>,
+    /// yt-dlp and what it started; `None` before it runs and once it has exited.
+    pub(crate) process: Option<ProcessTree>,
     intent: Intent,
     /// Legacy leftovers from earlier runs, handed over when a running job is removed.
     cleanup: Vec<String>,
@@ -491,7 +492,7 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
         let workspace = find_job(app, id).and_then(|j| j.workspace);
         state.live_jobs.lock().unwrap().insert(id.clone());
         state.running.lock().unwrap().insert(id.clone(), Running {
-            pid: None, intent: Intent::None, cleanup: Vec::new(), workspace,
+            process: None, intent: Intent::None, cleanup: Vec::new(), workspace,
         });
         state.workers.fetch_add(1, Ordering::SeqCst);
     }
@@ -753,27 +754,6 @@ pub fn pump(app: &AppHandle) {
     }
 }
 
-pub(crate) fn kill_tree(pid: u32, wait: bool) {
-    // yt-dlp.exe is a launcher that starts the real interpreter (and ffmpeg) as
-    // children, so the whole tree has to go.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if wait {
-            let _ = cmd.status();
-        } else {
-            let _ = cmd.spawn();
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (pid, wait);
-}
-
 // Pause, cancel and resume run under the `running` lock, as do process registration
 // (`execute`) and settling (`finish`), so they never interleave.
 
@@ -783,8 +763,8 @@ pub fn pause(app: &AppHandle, id: &str) {
         let mut running = state.running.lock().unwrap();
         if let Some(entry) = running.get_mut(id) {
             entry.request(Intent::Pause);
-            if let Some(pid) = entry.pid {
-                kill_tree(pid, false);
+            if let Some(process) = &entry.process {
+                process.terminate();
             }
         } else {
             // Queued, or claimed but not spawned yet: run_job notices the status and stops.
@@ -918,8 +898,8 @@ pub fn cancel(app: &AppHandle, id: &str) {
         let mut running = state.running.lock().unwrap();
         if let Some(entry) = running.get_mut(id) {
             entry.request(Intent::Cancel);
-            if let Some(pid) = entry.pid {
-                kill_tree(pid, false);
+            if let Some(process) = &entry.process {
+                process.terminate();
             }
             update_job(app, id, |j| j.cancel_requested = true);
             None
@@ -1095,8 +1075,8 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
                 entry.request(Intent::Cancel);
                 entry.cleanup.extend(leftovers.legacy.iter().cloned());
                 entry.workspace = leftovers.workspace.clone();
-                if let Some(pid) = entry.pid {
-                    kill_tree(pid, false);
+                if let Some(process) = &entry.process {
+                    process.terminate();
                 }
                 true
             }
@@ -1162,22 +1142,22 @@ pub fn shutdown(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.shutting_down.store(true, Ordering::SeqCst);
 
-    type Stopping = (String, Option<u32>, Intent, Vec<String>, Option<WorkspaceRef>);
+    type Stopping = (String, Intent, Vec<String>, Option<WorkspaceRef>);
     let stopping: Vec<Stopping> = {
         let mut running = state.running.lock().unwrap();
         running
             .iter_mut()
             .map(|(id, entry)| {
                 entry.request(Intent::Pause);
-                (id.clone(), entry.pid, entry.intent, entry.cleanup.clone(), entry.workspace.clone())
+                if let Some(process) = &entry.process {
+                    process.terminate();
+                }
+                (id.clone(), entry.intent, entry.cleanup.clone(), entry.workspace.clone())
             })
             .collect()
     };
-    let lookups: Vec<u32> = state.probes.lock().unwrap().values().copied().collect();
-    let exporting = crate::workshop::stop_for_shutdown(&state);
-    for pid in stopping.iter().filter_map(|s| s.1).chain(lookups).chain(exporting) {
-        kill_tree(pid, true);
-    }
+    state.probes.lock().unwrap().values().for_each(ProcessTree::terminate);
+    crate::workshop::stop_for_shutdown(&state);
     // A recording's Wallpaper Engine window must not outlive Claws.
     crate::workshop::close_recording_window(&state);
     crate::workshop::wait_for_export_cleanup(&state);
@@ -1194,7 +1174,7 @@ pub fn shutdown(app: &AppHandle) {
     let jobs_after_stop = {
         let jobs = state.jobs.lock().unwrap();
         jobs.iter()
-            .filter(|job| stopping.iter().any(|(id, _, intent, _, _)| id == &job.id && *intent == Intent::Cancel))
+            .filter(|job| stopping.iter().any(|(id, intent, _, _)| id == &job.id && *intent == Intent::Cancel))
             .map(|job| (job.id.clone(), (job.attempt, job.cancel_requested, PendingCleanup::of(job))))
             .collect::<HashMap<_, _>>()
     };
@@ -1203,7 +1183,7 @@ pub fn shutdown(app: &AppHandle) {
     let mut discard = HashMap::new();
     let mut removed = Vec::new();
     if workers_settled {
-        for (id, _, intent, legacy, workspace) in stopping {
+        for (id, intent, legacy, workspace) in stopping {
             if intent != Intent::Cancel {
                 continue;
             }
@@ -1400,7 +1380,7 @@ async fn run_prepared(
             return Outcome::failed("");
         }
         let entry = running.entry(id.to_string()).or_insert(Running {
-            pid: None,
+            process: None,
             intent: Intent::None,
             cleanup: Vec::new(),
             workspace: None,
@@ -1436,8 +1416,7 @@ async fn run_prepared(
     command
         .args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     // Spawned and registered under `running` after checking the shutdown flag under the
     // same lock, so shutdown either sees this process or it never starts.
@@ -1453,29 +1432,27 @@ async fn run_prepared(
             });
             return Outcome::failed("");
         }
-        let child = match command.spawn() {
+        let child = match owned_process::spawn(&mut command) {
             Ok(child) => child,
             Err(e) => return Outcome::failed(format!("Could not start yt-dlp: {e}")),
         };
-        if let Some(pid) = child.id() {
-            // A retry reuses the entry, keeping any pause or cancel that arrived between
-            // the two attempts.
-            let entry = running.entry(id.to_string()).or_insert(Running {
-                pid: Some(pid),
-                intent: Intent::None,
-                cleanup: Vec::new(),
-                workspace: None,
-            });
-            entry.pid = Some(pid);
-            // A pause or cancel may have landed (as a status) before the entry existed.
-            match job_status(app, id) {
-                Some(JobStatus::Paused) => entry.request(Intent::Pause),
-                Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
-                _ => {}
-            }
-            if entry.intent != Intent::None {
-                kill_tree(pid, false);
-            }
+        // A retry reuses the entry, keeping any pause or cancel that arrived between
+        // the two attempts.
+        let entry = running.entry(id.to_string()).or_insert(Running {
+            process: None,
+            intent: Intent::None,
+            cleanup: Vec::new(),
+            workspace: None,
+        });
+        entry.process = Some(child.tree());
+        // A pause or cancel may have landed (as a status) before the entry existed.
+        match job_status(app, id) {
+            Some(JobStatus::Paused) => entry.request(Intent::Pause),
+            Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
+            _ => {}
+        }
+        if entry.intent != Intent::None {
+            child.tree().terminate();
         }
         child
     };
@@ -1490,6 +1467,8 @@ async fn run_prepared(
     let stderr = child.stderr.take();
     let stderr_app = app.clone();
     let stderr_id = id.to_string();
+    let process = child.tree();
+    let stderr_process = process.clone();
     let processing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stderr_processing = processing.clone();
     // Why the run was stopped early (not enough space), from either stream's reader.
@@ -1548,10 +1527,8 @@ async fn run_prepared(
                     // shortfall found now would stop the job with a processing message.
                     let short = if final_stage { recheck_processing_space(&stderr_app, &stderr_id, &stderr_workspace).await } else { None };
                     if let Some(reason) = short {
-                        // A disk sample may finish after the process has been reaped.
-                        if let Some(pid) = stderr_app.state::<AppState>().running.lock().unwrap().get(&stderr_id).and_then(|r| r.pid) {
-                            kill_tree(pid, false);
-                        }
+                        // A disk sample may finish after the process has ended; then nothing is left to stop.
+                        stderr_process.terminate();
                         stderr_stopped.lock().unwrap().get_or_insert(reason);
                     }
                 }
@@ -1584,7 +1561,6 @@ async fn run_prepared(
     let mut progress = TransferProgress::new(&job.options.mode);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut budget = Budget::new(job, execution, &workspace.path);
-    let pid = child.id();
 
     if let Some(stdout) = child.stdout.take() {
         let mut reader = BufReader::new(stdout);
@@ -1601,9 +1577,7 @@ async fn run_prepared(
                         if let Some(reason) = budget.after_line(app, id, line, &progress).await {
                             // Not enough space: stop before the transfer (or before the
                             // disk fills), keeping what is already downloaded.
-                            if let Some(pid) = pid {
-                                kill_tree(pid, false);
-                            }
+                            process.terminate();
                             stopped.lock().unwrap().get_or_insert(reason);
                         }
                     }
@@ -1615,9 +1589,8 @@ async fn run_prepared(
     let status = child.wait().await;
     ledger_ticker.abort();
     ticker_live.store(false, Ordering::SeqCst);
-    // Forget the pid before `child` drops and Windows can reuse it.
     if let Some(entry) = state.running.lock().unwrap().get_mut(id) {
-        entry.pid = None;
+        entry.process = None;
     }
     let stderr_text = stderr_task.await.unwrap_or_default();
     match status {
@@ -2307,7 +2280,7 @@ mod tests {
         let saved = find_job(app, &id).unwrap();
         // Represent the captured stop request as the job's durable publication wins.
         t.state().running.lock().unwrap().insert(id.clone(), Running {
-            pid: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: saved.workspace,
+            process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: saved.workspace,
         });
         update_job(app, &id, |job| job.cancel_requested = cancel_requested);
         Some((t, id, workspace))
@@ -2702,7 +2675,7 @@ mod tests {
     #[test]
     fn cancel_is_not_downgraded_by_pause() {
         let mut entry = Running {
-            pid: Some(1),
+            process: None,
             intent: Intent::None,
             cleanup: Vec::new(),
             workspace: None,

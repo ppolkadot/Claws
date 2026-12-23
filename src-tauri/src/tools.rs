@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::error::{AppError, Result};
+use crate::owned_process;
 use crate::settings::Settings;
 use crate::state::AppState;
 
@@ -159,7 +160,7 @@ pub fn common_args(app: &AppHandle, settings: &Settings) -> Vec<String> {
 async fn run_version(program: &Path, arg: &str) -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(10),
-        command(program).arg(arg).kill_on_drop(true).output(),
+        owned_process::output(command(program).arg(arg)),
     )
     .await
     .ok()?

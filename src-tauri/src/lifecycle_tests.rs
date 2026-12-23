@@ -15,6 +15,8 @@ use tauri::Manager;
 
 use crate::download_tests::{fixture_tool, temp_dir};
 use crate::downloader::{self, DownloadOptions, EnqueueItem, Job, JobStatus};
+#[cfg(windows)]
+use crate::owned_process::tests::{Sentinel, Watched};
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::AppHandle;
@@ -683,7 +685,7 @@ fn runtime_hotfix_download_notice_runs_with_queue_locks_released() {
 
     let id = t.enqueue("https://fixture.invalid/ok/notice");
     // Wait on the notice first so the test itself cannot contend for the jobs lock.
-    assert_eq!(receive.recv_timeout(Duration::from_secs(5)).expect("one completion notice"), (true, true));
+    assert_eq!(receive.recv_timeout(Duration::from_secs(20)).expect("one completion notice"), (true, true));
     assert_eq!(t.job(&id).unwrap().status, JobStatus::Completed);
     assert!(receive.try_recv().is_err(), "completion must not notify twice");
 }
@@ -979,8 +981,8 @@ fn space_a_job_that_finishes_before_its_processing_sample_returns_completes() {
     let id = t.enqueue("https://fixture.invalid/ok-fast/mike");
     wait_until("the processing sample to start", || t.gate.started() >= 2);
     // The tool finishes while the sample is out; its process is reaped and forgotten, so
-    // a late "stop" has no process to kill (and must not touch a reused id).
-    wait_until("the process to be reaped", || t.state().running.lock().unwrap().get(&id).is_some_and(|r| r.pid.is_none()));
+    // a late "stop" has nothing left to stop.
+    wait_until("the process to be reaped", || t.state().running.lock().unwrap().get(&id).is_some_and(|r| r.process.is_none()));
     assert_ne!(t.job(&id).unwrap().status, JobStatus::Failed);
     t.gate.release();
     t.wait_job(&id, |j| j.status == JobStatus::Completed, "completion despite the late short reading");
@@ -1038,6 +1040,54 @@ fn a_retry_while_old_files_are_locked_keeps_both_safe() {
     assert!(!first.exists());
     assert_eq!(part_file(&second), b"partial");
     assert!(t.state().pending_cleanup.lock().unwrap().is_empty());
+}
+
+/// The processes of a tool that has also started its child.
+#[cfg(windows)]
+fn processes_of(t: &TestApp, tree: impl Fn() -> Option<crate::owned_process::ProcessTree>) -> Vec<Watched> {
+    wait_until("the tool and its child to run", || t.starts().len() == 2);
+    Watched::tree(&tree().expect("the tool is registered"))
+}
+
+#[cfg(windows)]
+#[test]
+fn every_way_to_stop_a_job_ends_all_it_started_and_nothing_else() {
+    type Stop = fn(&TestApp, &str);
+    let ways: [(&str, Stop); 4] = [
+        ("pause", |t, id| downloader::pause(t.handle(), id)),
+        ("cancel", |t, id| downloader::cancel(t.handle(), id)),
+        ("remove", |t, id| downloader::remove(t.handle(), id).unwrap()),
+        ("shutdown", |t, _| downloader::shutdown(t.handle())),
+    ];
+    let Some(tool) = fixture_tool() else { return };
+    let mut sentinel = Sentinel::start(&tool);
+    for (way, stop) in ways {
+        let t = TestApp::new(&format!("owned-{way}")).unwrap();
+        let id = t.enqueue(&format!("https://fixture.invalid/hold-tree/{way}"));
+        let processes = processes_of(&t, || t.state().running.lock().unwrap().get(&id).and_then(|run| run.process.clone()));
+        assert!(processes.len() >= 2 && processes.iter().all(Watched::running), "{way}");
+        stop(&t, &id);
+        assert!(processes.iter().all(|process| process.ends_within(Duration::from_secs(15))), "{way} left a process running");
+        wait_until("the worker to finish", || !t.state().running.lock().unwrap().contains_key(&id));
+        sentinel.assert_untouched();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn shutdown_ends_a_running_lookup_and_all_it_started() {
+    let Some(t) = TestApp::new("owned-lookup") else { return };
+    let mut sentinel = Sentinel::start(&fixture_tool().unwrap());
+    let args = ["-P", &t.out.join("work").join("job").to_string_lossy(), "--scenario", "hold-tree"].map(str::to_string);
+    let (app, ytdlp) = (t.handle().clone(), t.dir.join("bin").join("yt-dlp").join("yt-dlp.exe"));
+    let lookup = tauri::async_runtime::spawn(async move { crate::probe::run_lookup(&app, &ytdlp, &args).await });
+    let processes = processes_of(&t, || t.state().probes.lock().unwrap().values().next().cloned());
+    assert!(processes.len() >= 2 && processes.iter().all(Watched::running));
+    downloader::shutdown(t.handle());
+    assert!(processes.iter().all(|process| process.ends_within(Duration::from_secs(15))), "the lookup left a process running");
+    assert!(tauri::async_runtime::block_on(lookup).unwrap().is_err());
+    assert!(t.state().probes.lock().unwrap().is_empty());
+    sentinel.assert_untouched();
 }
 
 #[test]

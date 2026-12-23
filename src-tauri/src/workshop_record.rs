@@ -21,9 +21,9 @@ use tokio::process::Command;
 
 use crate::{
     bounded_io::read_tail,
-    downloader::kill_tree,
     encoder::{self, Encoder},
     export_progress::{FfmpegProgress, ProgressParser, Stage, Tracker, Unit},
+    owned_process::{self, ProcessTree},
     scene_pkg::{Authored, SceneInfo},
     win_window::{self, Display},
     workshop_media::Probe,
@@ -302,7 +302,7 @@ pub fn looks_frozen(differences: &[f64]) -> bool {
 
 /// Looks at three short stretches of the recording for any change between frames. `None` when it
 /// could not be checked: a check that fails is never a reason to throw a recording away.
-async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync)) -> Option<bool> {
+async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<bool> {
     let mut differences = Vec::new();
     for share in [0.25, 0.5, 0.75] {
         let start = (f64::from(length) * share - 1.0).max(0.0);
@@ -315,12 +315,9 @@ async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn
             .args(["-vf", "scale=160:-2,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-,metadata=print:key=lavfi.signalstats.UAVG:file=-,metadata=print:key=lavfi.signalstats.VAVG:file=-", "-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = command.spawn().ok()?;
-        if !on_spawn(child.id()) { let _ = child.kill().await; return None; }
+            .stderr(Stdio::null());
+        let mut child = owned_process::spawn(&mut command).ok()?;
+        if !on_spawn(Some(child.tree())) { let _ = child.kill().await; return None; }
         let stdout = child.stdout.take()?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(crate::bounded_io::read_capped(stdout, 256 * 1024), child.wait())
@@ -370,6 +367,8 @@ pub(crate) fn lock_engine_path(exe: &Path) -> std::io::Result<Vec<std::fs::File>
 
 /// Runs Wallpaper Engine's command line. It returns as soon as it has passed the order on (or
 /// has become the running Wallpaper Engine itself, which is why it is never waited for).
+/// Started plainly on purpose, never through `owned_process`: it is the user's program, and a
+/// Wallpaper Engine started this way has to keep running when the recording, or Claws, ends.
 pub(crate) fn engine_command(exe: &Path, args: &[&str]) -> std::io::Result<()> {
     #[cfg(windows)]
     let held = lock_engine_path(exe)?;
@@ -488,8 +487,8 @@ pub struct RecordRequest<'a> {
     pub moves: bool,
     pub tracker: &'a Tracker,
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
-    /// Records FFmpeg's process id so Cancel and shutdown can stop it; false means stop now.
-    pub on_spawn: &'a (dyn Fn(Option<u32>) -> bool + Sync),
+    /// Records FFmpeg's process tree so Cancel and shutdown can stop it; false means stop now.
+    pub on_spawn: &'a (dyn Fn(Option<ProcessTree>) -> bool + Sync),
     /// Whether the drive is nearly full; polled every few seconds while recording.
     pub low_space: &'a (dyn Fn() -> bool + Sync),
     /// Which Wallpaper Engine window is open, for shutdown (`None` once it is closed).
@@ -620,19 +619,12 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
         .args(capture_args(window as i64, capture, request.pre_roll, request.partial))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().map_err(|_| fail("Couldn't start FFmpeg to record this wallpaper.", ""))?;
-    let pid = child.id();
+        .stderr(Stdio::piped());
+    let mut child = owned_process::spawn(&mut command).map_err(|_| fail("Couldn't start FFmpeg to record this wallpaper.", ""))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let errors = tokio::spawn(read_tail(stderr, 16 * 1024));
-    if !(request.on_spawn)(pid) {
-        if let Some(pid) = pid {
-            kill_tree(pid, true);
-        }
+    if !(request.on_spawn)(Some(child.tree())) {
         let _ = child.kill().await;
         let _ = errors.await;
         return Ok(Recorded::Cancelled);
@@ -669,9 +661,6 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
             }
             if stop {
                 // Stop FFmpeg here, so that its output ends and the reader below can finish.
-                if let Some(pid) = pid {
-                    kill_tree(pid, true);
-                }
                 let _ = child.kill().await;
                 return None;
             }
@@ -825,11 +814,11 @@ pub async fn has_gfxcapture(ffmpeg: &Path) -> bool {
     has_gfxcapture_tracked(ffmpeg, &|_| true, &|| false).await.unwrap_or(false)
 }
 
-/// Same as `has_gfxcapture`, but registers the child PID and returns `None` when cancelled so
+/// Same as `has_gfxcapture`, but registers the process and returns `None` when cancelled so
 /// a cancelled probe is never cached.
 pub async fn has_gfxcapture_tracked(
     ffmpeg: &Path,
-    on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync),
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<bool> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
@@ -841,13 +830,9 @@ pub async fn has_gfxcapture_tracked(
         return Some(*known);
     }
     let mut command = Command::new(ffmpeg);
-    command.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let found = if let Ok(mut child) = command.spawn() {
-        let pid = child.id();
-        if !on_spawn(pid) {
-            if let Some(pid) = pid { kill_tree(pid, true); }
+    command.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let found = if let Ok(mut child) = owned_process::spawn(&mut command) {
+        if !on_spawn(Some(child.tree())) {
             let _ = child.kill().await;
             return None;
         }
@@ -859,21 +844,12 @@ pub async fn has_gfxcapture_tracked(
             }).await;
             match result {
                 Ok(Some(found)) => found,
-                Ok(None) => {
-                    if matches!(child.try_wait(), Ok(None)) {
-                        if let Some(pid) = pid { kill_tree(pid, true); }
-                        let _ = child.kill().await;
-                    }
-                    false
-                }
-                Err(_) => {
-                    if let Some(pid) = pid { kill_tree(pid, true); }
+                Ok(None) | Err(_) => {
                     let _ = child.kill().await;
                     false
                 }
             }
         } else {
-            if let Some(pid) = pid { kill_tree(pid, true); }
             let _ = child.kill().await;
             false
         };
@@ -1342,7 +1318,7 @@ mod tests {
         let titles = Mutex::new(Vec::<String>::new());
         let announce = |_title: Option<&str>| {};
         let cancelled = || false;
-        let on_spawn = |_pid: Option<u32>| true;
+        let on_spawn = |_process: Option<ProcessTree>| true;
         let low_space = || drive_full;
         let request = RecordRequest {
             ffmpeg: &ffmpeg,
@@ -1483,13 +1459,8 @@ mod tests {
         title: Option<String>,
         engine: PathBuf,
         partial_exists: bool,
-        ffmpeg_pid: Option<u32>,
+        ffmpeg: Option<ProcessTree>,
         reached: Vec<Stage>,
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        let output = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output().unwrap();
-        String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
     }
 
     /// Records 20 s of a scene at 720p and cancels once `stage` has been reached and `after`
@@ -1513,17 +1484,15 @@ mod tests {
         let watch_reached = reached_at.clone();
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let titles = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-        let pids = std::sync::Arc::new(Mutex::new(Vec::<u32>::new()));
+        let processes = std::sync::Arc::new(Mutex::new(Vec::<ProcessTree>::new()));
         let engine_exe = engine.exe.clone();
         let task = {
-            let (flag, titles, pids, tracker) = (flag.clone(), titles.clone(), pids.clone(), tracker.clone());
+            let (flag, titles, processes, tracker) = (flag.clone(), titles.clone(), processes.clone(), tracker.clone());
             let (ffmpeg, ffprobe, partial, project) = (ffmpeg.clone(), ffprobe.clone(), partial.clone(), project.clone());
             tokio::spawn(async move {
                 let cancelled = || flag.load(std::sync::atomic::Ordering::SeqCst);
-                let on_spawn = |pid: Option<u32>| {
-                    if let Some(pid) = pid {
-                        pids.lock().unwrap().push(pid);
-                    }
+                let on_spawn = |process: Option<ProcessTree>| {
+                    processes.lock().unwrap().extend(process);
                     true
                 };
                 let announce = |_title: Option<&str>| {};
@@ -1566,9 +1535,7 @@ mod tests {
         }
         if like_shutdown {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            for pid in pids.lock().unwrap().iter() {
-                kill_tree(*pid, true);
-            }
+            processes.lock().unwrap().iter().for_each(ProcessTree::terminate);
             if let Some(title) = titles.lock().unwrap().first() {
                 close_window(&engine_exe, title, Duration::ZERO);
             }
@@ -1587,7 +1554,7 @@ mod tests {
             title: titles.lock().unwrap().first().cloned(),
             engine: engine_exe,
             partial_exists: partial.exists(),
-            ffmpeg_pid: pids.lock().unwrap().first().copied(),
+            ffmpeg: processes.lock().unwrap().first().cloned(),
             reached,
         };
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1614,8 +1581,8 @@ mod tests {
             if let Some(title) = &run.title {
                 assert_eq!(win_window::find_window(title, &run.engine), None, "{name}: Wallpaper Engine's window is gone");
             }
-            if let Some(pid) = run.ffmpeg_pid {
-                assert!(!pid_alive(pid), "{name}: FFmpeg (pid {pid}) is gone");
+            if let Some(ffmpeg) = run.ffmpeg {
+                assert!(ffmpeg.process_ids().is_empty(), "{name}: FFmpeg is gone");
             }
             eprintln!("cancel {name}: ok, stages {:?}", run.reached);
         }

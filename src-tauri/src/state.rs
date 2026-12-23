@@ -53,8 +53,8 @@ pub struct AppState {
     /// Jobs with a live worker; `pump` never gives a job a second one (a pause and resume
     /// can requeue it while the first still waits). Leaf lock, taken inside `jobs`.
     pub live_jobs: Mutex<HashSet<String>>,
-    /// Running link lookups (probe id → process id), so shutdown can stop their trees.
-    pub probes: Mutex<HashMap<u64, u32>>,
+    /// Running link lookups (probe id → process tree), so shutdown can stop them.
+    pub probes: Mutex<HashMap<u64, crate::owned_process::ProcessTree>>,
     /// The last few lookups, for the link cache.
     pub recent_probes: Mutex<Vec<(String, ProbeResult)>>,
     /// Launched by "Open at login": stay in the notification area until asked.

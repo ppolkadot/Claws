@@ -12,6 +12,8 @@ use std::{
 
 use tokio::process::Command;
 
+use crate::owned_process::{self, ProcessTree};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoder {
     Nvenc,
@@ -151,7 +153,7 @@ pub async fn pick_tested(
     width: u32,
     height: u32,
     fps: u32,
-    on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync),
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Encoder> {
     for encoder in ORDER {
@@ -166,19 +168,14 @@ pub async fn pick_tested(
         args.extend(encoder.args(width, height, fps));
         args.extend(["-f", "null", "-"].map(str::to_string));
         let mut command = Command::new(ffmpeg);
-        command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let Ok(mut child) = command.spawn() else { continue };
-        let pid = child.id();
-        if !on_spawn(pid) {
-            if let Some(pid) = pid { crate::downloader::kill_tree(pid, true); }
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let Ok(mut child) = owned_process::spawn(&mut command) else { continue };
+        if !on_spawn(Some(child.tree())) {
             let _ = child.kill().await;
             return None;
         }
         let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
         if result.is_err() {
-            if let Some(pid) = pid { crate::downloader::kill_tree(pid, true); }
             let _ = child.kill().await;
         }
         on_spawn(None);
@@ -198,11 +195,11 @@ pub async fn available(ffmpeg: &Path) -> Vec<Encoder> {
     available_tracked(ffmpeg, &|_| true, &|| false).await.unwrap_or_default()
 }
 
-/// Same as `available`, but registers each child PID and stops between probes on cancel.
+/// Same as `available`, but registers each process and stops between probes on cancel.
 /// Returns `None` when cancelled so partial results are never cached.
 pub async fn available_tracked(
     ffmpeg: &Path,
-    on_spawn: &(dyn Fn(Option<u32>) -> bool + Sync),
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<Encoder>> {
     if cancelled() {
@@ -221,19 +218,14 @@ pub async fn available_tracked(
             continue;
         }
         let mut command = Command::new(ffmpeg);
-        command.args(probe_args(encoder)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let Ok(mut child) = command.spawn() else { continue };
-        let pid = child.id();
-        if !on_spawn(pid) {
-            if let Some(pid) = pid { crate::downloader::kill_tree(pid, true); }
+        command.args(probe_args(encoder)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let Ok(mut child) = owned_process::spawn(&mut command) else { continue };
+        if !on_spawn(Some(child.tree())) {
             let _ = child.kill().await;
             return None;
         }
         let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
         if result.is_err() {
-            if let Some(pid) = pid { crate::downloader::kill_tree(pid, true); }
             let _ = child.kill().await;
         }
         on_spawn(None);
@@ -279,11 +271,11 @@ mod tests {
         let Some(tools) = crate::download_tests::ffmpeg_dir() else { return };
         let ffmpeg = tools.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
         let events = Mutex::new(Vec::new());
-        let chosen = pick_tested(&ffmpeg, &[], 640, 360, 30, &|pid| { events.lock().unwrap().push(pid); true }, &|| false).await;
+        let chosen = pick_tested(&ffmpeg, &[], 640, 360, 30, &|process| { events.lock().unwrap().push(process.is_some()); true }, &|| false).await;
         assert_eq!(chosen, Some(Encoder::X264));
         let events = events.lock().unwrap();
-        assert!(events.first().is_some_and(Option::is_some));
-        assert_eq!(events.last(), Some(&None));
+        assert_eq!(events.first(), Some(&true));
+        assert_eq!(events.last(), Some(&false));
     }
 
     #[cfg(windows)]
@@ -294,7 +286,7 @@ mod tests {
         let script = dir.join("slow-ffmpeg.cmd");
         std::fs::write(&script, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
 
-        let spawned = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let spawned = Arc::new(Mutex::new(Vec::<ProcessTree>::new()));
         let flag = Arc::new(AtomicBool::new(false));
         let (spawned_task, flag_task, script_task) = (spawned.clone(), flag.clone(), script.clone());
         let task = tokio::spawn(async move {
@@ -304,10 +296,8 @@ mod tests {
                 1920,
                 1080,
                 30,
-                &|pid| {
-                    if let Some(pid) = pid {
-                        spawned_task.lock().unwrap().push(pid);
-                    }
+                &|process| {
+                    spawned_task.lock().unwrap().extend(process);
                     true
                 },
                 &|| flag_task.load(Ordering::SeqCst),
@@ -318,9 +308,9 @@ mod tests {
         while spawned.lock().unwrap().is_empty() && wait_start.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        let first_pid = *spawned.lock().unwrap().first().expect("candidate 1 spawned");
+        let first = spawned.lock().unwrap().first().cloned().expect("candidate 1 spawned");
         flag.store(true, Ordering::SeqCst);
-        crate::downloader::kill_tree(first_pid, true);
+        first.terminate();
 
         let chosen = tokio::time::timeout(Duration::from_secs(5), task).await.expect("probe stopped promptly").unwrap();
         assert_eq!(chosen, None);

@@ -12,9 +12,9 @@ use tauri::Manager;
 use crate::AppHandle;
 
 use crate::bounded_io;
-use crate::downloader::kill_tree;
 use crate::error::{AppError, Result};
 use crate::links;
+use crate::owned_process;
 use crate::state::AppState;
 use crate::tools;
 
@@ -397,22 +397,18 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
     command
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
 
     // Registered under `probes` after checking the shutdown flag under the same lock.
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (mut child, pid) = {
+    let mut child = {
         let mut probes = state.probes.lock().unwrap();
         if state.shutting_down.load(Ordering::SeqCst) {
             return Err(AppError::msg("Claws is closing."));
         }
-        let child = command.spawn()?;
-        let pid = child.id();
-        if let Some(pid) = pid {
-            probes.insert(id, pid);
-        }
-        (child, pid)
+        let child = owned_process::spawn(&mut command)?;
+        probes.insert(id, child.tree());
+        child
     };
     let _slot = ProbeSlot { state: &state, id };
 
@@ -442,16 +438,9 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
         Ok((stdout, child.wait().await))
     })
     .await;
-    let stop = |child_pid: Option<u32>| async move {
-        // Kill the tree first: dropping the child alone would orphan yt-dlp's interpreter.
-        if let Some(pid) = child_pid {
-            let _ = tokio::task::spawn_blocking(move || kill_tree(pid, true)).await;
-        }
-    };
     let (stdout, status) = match finished {
         Ok(Ok((stdout, status))) => (stdout.unwrap_or_default(), status?),
         Ok(Err(())) => {
-            stop(pid).await;
             let _ = child.kill().await;
             return Err(AppError::msg(format!(
                 "That link returned more information than Claws accepts ({} MB). For a very large playlist or channel, try a smaller part of it.",
@@ -459,7 +448,6 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
             )));
         }
         Err(_) => {
-            stop(pid).await;
             let _ = child.kill().await;
             return Err(AppError::msg("Timed out while reading that link."));
         }

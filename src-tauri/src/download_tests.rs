@@ -15,9 +15,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::download_policy::{self, classify, FailureKind, JobExecution, Source};
 use crate::downloader;
+use crate::owned_process;
 use crate::settings::Settings;
 
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
@@ -59,35 +61,6 @@ fn legacy_cleanup_leaves_unrelated_files() {
     }
     downloader::remove_partials_now(&[dir.join("clip.mp4").to_string_lossy().into_owned()]);
     assert_eq!(names(&dir), vec!["clip.mp4", "clip.mp4.partnership"]);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[cfg(windows)]
-#[test]
-fn kill_tree_stops_the_whole_process_tree() {
-    use std::io::{BufRead, BufReader};
-    let Some(tool) = fixture_tool() else {
-        eprintln!("skipped: build claws-fixture-tool with --features test-tools");
-        return;
-    };
-    let dir = temp_dir("tree");
-    let mut child = std::process::Command::new(&tool)
-        .args(["-P", &dir.to_string_lossy(), "--scenario", "tree"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let grandchild: u32 = lines
-        .find_map(|l| l.ok()?.strip_prefix("CHILD|").and_then(|p| p.parse().ok()))
-        .expect("the tool reports its child");
-    downloader::kill_tree(child.id(), true);
-    let _ = child.wait();
-    let alive = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {grandchild}"), "/NH"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&grandchild.to_string()))
-        .unwrap_or(false);
-    assert!(!alive, "the grandchild {grandchild} survived");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -173,18 +146,22 @@ fn run_policy(ytdlp: &Path, workspace: &Path, media: Media<'_>, overrides: &[&st
     args.extend(overrides.iter().map(|s| s.to_string()));
     args.extend(tail);
     let started = Instant::now();
-    let mut child = Command::new(ytdlp).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || std::io::read_to_string(stdout).unwrap_or_default());
-    let err = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap_or_default());
-    if let Some(after) = kill_after {
-        std::thread::sleep(after);
-        downloader::kill_tree(child.id(), true);
-    }
-    let status = child.wait().unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = tauri::async_runtime::block_on(async {
+        let mut command = tokio::process::Command::new(ytdlp);
+        let mut child = owned_process::spawn(command.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let (mut stdout, mut stderr, tree) = (child.stdout.take().unwrap(), child.stderr.take().unwrap(), child.tree());
+        let stop = async {
+            if let Some(after) = kill_after {
+                tokio::time::sleep(after).await;
+                tree.terminate();
+            }
+        };
+        tokio::join!(child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), stop).0.unwrap()
+    });
     let _ = std::fs::remove_file(&info);
-    Run { code: status.code(), stdout: out.join().unwrap(), stderr: err.join().unwrap(), elapsed: started.elapsed() }
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Run { code: status.code(), stdout: text(&out), stderr: text(&err), elapsed: started.elapsed() }
 }
 
 fn sha256_file(path: &Path) -> String {
