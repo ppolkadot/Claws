@@ -2732,15 +2732,22 @@ fn a_cancel_that_comes_too_late_leaves_a_published_download_its_recovery() {
 /// The other order: Cancel is first, and then the publication fails halfway.
 #[test]
 fn a_cancel_does_not_take_a_download_whose_publication_fails_halfway() {
-    for point in ["publishing", "moved"] {
+    // The last one comes after the failure, before the worker has settled the job.
+    for (point, late) in [("publishing", false), ("moved", false), ("moved", true)] {
         let Some(t) = TestApp::new("cancel-halfway") else { return };
         let id = t.enqueue("https://fixture.invalid/merge-hold/half");
         let workspace = t.wait_job(&id, |j| j.status == JobStatus::Processing, "the merge").workspace.unwrap().path;
         let (app, job) = (t.handle().clone(), id.clone());
-        crate::test_points::at(point, &id, move || {
+        let cancel = move || {
             downloader::cancel(&app, &job);
             Err(std::io::Error::other("the drive is full"))
-        });
+        };
+        if late {
+            crate::test_points::at(point, &id, || Err(std::io::Error::other("the drive is full")));
+            crate::test_points::at("settling", &id, cancel);
+        } else {
+            crate::test_points::at(point, &id, cancel);
+        }
         release_merges(&t);
         wait_until("the worker to settle", || !is_running(&t, &id) && t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
         assert_eq!(t.out.join("half.mp4").exists(), point == "moved");
@@ -2769,6 +2776,23 @@ fn a_publication_that_succeeds_wins_over_a_cancel_that_came_during_it() {
     let job = t.wait_job(&id, |j| matches!(j.status, JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled), "the end");
     assert!(job.status == JobStatus::Completed && !job.cancel_requested);
     assert_eq!(library_entries(&t, &id), 1);
+}
+
+/// A press that comes when the download is long finished, and its work folder gone.
+#[test]
+fn a_cancel_changes_nothing_about_a_finished_download() {
+    let Some(t) = TestApp::new("cancel-finished") else { return };
+    let id = t.enqueue("https://fixture.invalid/merge-hold/done");
+    let workspace = t.wait_job(&id, |j| j.status == JobStatus::Processing, "the merge").workspace.unwrap().path;
+    release_merges(&t);
+    t.wait_job(&id, |j| j.status == JobStatus::Completed, "the completion");
+    wait_until("the work folder to go", || !workspace.exists() && t.state().pending_cleanup.lock().unwrap().is_empty());
+    downloader::cancel(t.handle(), &id);
+    let job = t.job(&id).unwrap();
+    assert!(job.status == JobStatus::Completed && !job.cancel_requested && job.error.is_none(), "{:?}", job.status);
+    assert_eq!(std::fs::read(t.out.join("done.mp4")).unwrap(), b"merged");
+    assert_eq!(library_entries(&t, &id), 1);
+    assert!(t.state().pending_cleanup.lock().unwrap().is_empty());
 }
 
 /// A download no worker has: its marker decides whether a cancel may take the files.

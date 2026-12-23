@@ -2533,6 +2533,8 @@ fn settle(app: &AppHandle, id: &str, entry: Option<Running>, outcome: &Outcome, 
 
 async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     let state = app.state::<AppState>();
+    #[cfg(test)]
+    let _ = crate::test_points::reached("settling", id);
     // Library first, then the queue, then the work folder: a crash between any two leaves
     // a record that completes the job at the next start.
     if outcome.success {
