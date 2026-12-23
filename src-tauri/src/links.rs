@@ -73,14 +73,18 @@ pub fn lookup(app: &AppHandle, url: &str) -> Option<CachedLink> {
 }
 
 /// Saves the details a download was started from: from the recent lookup, or from this
-/// cache when they were shown from it and not refreshed yet.
+/// cache when they were shown from it and not refreshed yet. The recent lookup is taken now;
+/// the files are read and written on a blocking thread, since each write waits for the disk
+/// and for every other JSON write. Nothing waits for it: this cache is best effort.
 pub fn remember_download(app: &AppHandle, source: &str) {
     let Ok(source) = validate_url(source) else { return };
-    let state = app.state::<AppState>();
-    let result = probe::recent(&state, &source).or_else(|| lookup(app, &source).map(|c| c.result));
-    if let Some(result) = result {
-        write(&dir(app), &[source.as_str(), result.url.as_str()], &result);
-    }
+    let recent = probe::recent(&app.state::<AppState>(), &source);
+    let app = app.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        if let Some(result) = recent.or_else(|| lookup(&app, &source).map(|c| c.result)) {
+            write(&dir(&app), &[source.as_str(), result.url.as_str()], &result);
+        }
+    }));
 }
 
 /// Updates the details of a link downloaded before; links only looked up are not saved.

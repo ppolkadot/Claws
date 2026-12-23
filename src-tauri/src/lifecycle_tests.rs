@@ -2320,3 +2320,39 @@ fn a_cancel_never_settled_before_the_end_keeps_files_that_were_being_moved() {
     assert_eq!(library_entries(&t, &id), 1);
     assert_eq!(t.starts().len(), 1, "the download ran again");
 }
+
+#[test]
+fn adding_a_download_does_not_wait_for_its_link_to_be_cached() {
+    let t = settings_app("enqueue-cache");
+    // Occupies the only slot, so nothing starts.
+    let blocker: Job = serde_json::from_value(serde_json::json!({"id":"blocker","url":"https://fixture.invalid/blocker","title":"Blocker","options":{},"status":"downloading","progress":0,"createdAt":0})).unwrap();
+    t.state().settings.lock().unwrap().max_concurrent = 1;
+    t.state().jobs.lock().unwrap().push(blocker);
+    let details = |link: &str| serde_json::from_value::<crate::probe::ProbeResult>(serde_json::json!({
+        "kind": "video", "url": link, "title": "Looked up", "uploader": null, "thumbnail": null,
+        "duration": 10.0, "site": "Example", "heights": [1080], "subtitles": [], "entries": []
+    })).unwrap();
+    let links = ["https://fixture.invalid/one", "https://fixture.invalid/two"];
+    for link in links {
+        t.state().recent_probes.lock().unwrap().push((link.into(), details(link)));
+    }
+    let add = |link: &str| {
+        let item: EnqueueItem = serde_json::from_value(serde_json::json!({ "url": link, "title": link })).unwrap();
+        crate::commands::enqueue(t.handle().clone(), vec![item], DownloadOptions::default(), Some(link.into()))
+    };
+
+    let slow = SlowStore::hold(&t.dir);
+    let started = Instant::now();
+    links.iter().for_each(|link| drop(add(link).unwrap()));
+    assert!(add(links[0]).is_err(), "the same download twice");
+    assert!(started.elapsed() < Duration::from_secs(1), "waited for another save: {:?}", started.elapsed());
+    // Many later lookups must not push the details out before they are written.
+    t.state().recent_probes.lock().unwrap().clear();
+    drop(slow);
+
+    let queued: Vec<String> = downloader::list(t.handle()).into_iter().skip(1).map(|job| job.url).collect();
+    assert_eq!(queued, links);
+    for link in links {
+        wait_until("the link to be cached", || crate::links::lookup(t.handle(), link).is_some_and(|saved| saved.result.title == "Looked up"));
+    }
+}
