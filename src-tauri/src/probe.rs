@@ -404,13 +404,15 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let _slot = ProbeSlot { state: &state, id };
     let started = {
-        let mut probes = state.probes.lock().unwrap();
+        let probes = state.probes.lock().unwrap();
         let closing = || state.shutting_down.load(Ordering::SeqCst);
         if closing() {
             return Err(AppError::msg("Claws is closing."));
         }
-        // Looked at again before it runs: creating a process can take a while.
-        owned_process::spawn_registered(&mut command, |tree| {
+        // Looked at again before it runs: creating a process can take a while. `probes` is let go
+        // of with the registration, so that nobody has to wait until it runs.
+        owned_process::spawn_registered(&mut command, move |tree| {
+            let mut probes = probes;
             probes.insert(id, tree);
             !closing()
         })

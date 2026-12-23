@@ -1715,8 +1715,8 @@ async fn run_prepared(
     // Spawned and registered under `running` after checking the shutdown flag under the
     // same lock, so shutdown either sees this process or it never starts. It is registered
     // before it runs, and does not run at all if the job was paused or cancelled by then.
-    let mut child = {
-        let mut running = state.running.lock().unwrap();
+    let started = {
+        let running = state.running.lock().unwrap();
         if state.shutting_down.load(Ordering::SeqCst) {
             update_job(app, id, |j| {
                 if j.status.is_active() {
@@ -1727,7 +1727,11 @@ async fn run_prepared(
             });
             return Outcome::failed("");
         }
-        let started = owned_process::spawn_registered(&mut command, |tree| {
+        // `running` is let go of with the registration. From then on a stop reaches the tool, and
+        // need not wait until it runs.
+        let closing = &state.shutting_down;
+        owned_process::spawn_registered(&mut command, move |tree| {
+            let mut running = running;
             // A retry reuses the entry, keeping any pause or cancel that arrived between
             // the two attempts.
             let entry = running.entry(id.to_string()).or_insert(Running {
@@ -1738,15 +1742,16 @@ async fn run_prepared(
             });
             entry.process = Some(tree);
             // Claws may have begun to close while the process was being created.
-            if state.shutting_down.load(Ordering::SeqCst) {
+            if closing.load(Ordering::SeqCst) {
                 entry.request(Intent::Pause);
             }
             entry.may_start(job_status(app, id))
-        });
-        if let Ok(Some(child)) = started {
-            child
-        } else {
-            if let Some(entry) = running.get_mut(id) {
+        })
+    };
+    let mut child = match started {
+        Ok(Some(child)) => child,
+        started => {
+            if let Some(entry) = state.running.lock().unwrap().get_mut(id) {
                 entry.process = None;
             }
             // An empty message: the intent already says what became of the job.
@@ -2685,6 +2690,34 @@ pub(crate) mod tests {
         t.state().workers.fetch_add(1, Ordering::SeqCst);
         let _slot = WorkerSlot { app: app.clone(), id: id.clone() };
         tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(app, id)).await }).is_ok()
+    }
+
+    /// Another program suspends a tool that is just being created. A cancel does not wait for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_cancel_does_not_wait_for_a_program_that_holds_a_starting_tool() {
+        let Some(t) = crate::lifecycle_tests::TestApp::new("held-start") else { return };
+        let id = claimed(&t, "https://fixture.invalid/hang/held");
+        let (app, job) = (t.handle().clone(), id.clone());
+        let (answer, answered) = std::sync::mpsc::channel();
+        crate::owned_process::hooks::at(&crate::owned_process::hooks::CREATED, move |tree| {
+            let hold = crate::owned_process::tests::Hold::on(tree);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let (done, cancelled) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    cancel(&app, &job);
+                    let _ = done.send(());
+                });
+                let in_time = cancelled.recv_timeout(Duration::from_millis(400)).is_ok();
+                drop(hold);
+                let _ = answer.send(in_time);
+            });
+        });
+        assert!(run_here(&t, &id), "the job did not end");
+        assert!(answered.recv_timeout(Duration::from_secs(5)).unwrap(), "the cancel waited for the other program");
+        assert_eq!(find_job(t.handle(), &id).unwrap().status, JobStatus::Cancelled);
+        assert_eq!(t.starts().len(), 0, "yt-dlp ran");
     }
 
     /// What a folder holds, by name and size, without opening any of it.

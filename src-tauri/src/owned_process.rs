@@ -279,17 +279,17 @@ fn spawn_with(
     } else {
         None
     };
+    let Some(resumed) = resumed else {
+        child.tree.end()?;
+        return Ok(None);
+    };
+    // Without a lock: a stop that comes meanwhile ends the tool at once.
+    let runs = resumed.and_then(|held| held.map_or(Ok(()), |held| job::let_go(&child.child, held)));
     #[cfg(all(test, windows))]
-    if let Some(Err(error)) = &resumed {
+    if let Err(error) = &runs {
         start_report::print(&child, error);
     }
-    match resumed {
-        Some(resumed) => resumed.map(|()| Some(child)),
-        None => {
-            child.tree.end()?;
-            Ok(None)
-        }
-    }
+    runs.map(|()| Some(child))
 }
 
 /// Runs a tool to its end and returns what it printed, like `Command::output`.
@@ -356,7 +356,8 @@ mod job {
     ///
     /// Fails unless the process has the one thread it was created with, and that one never ran.
     /// Anything else means another program had a hand in it, and nobody can say what runs.
-    pub fn resume(child: &Child) -> io::Result<()> {
+    /// If another program has suspended that thread too, it is returned, for `let_go`.
+    pub fn resume(child: &Child) -> io::Result<Option<u32>> {
         let id = child.id().ok_or(io::ErrorKind::NotFound)?;
         let thread_id = only_thread(child)?;
         let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, thread_id)?.0) };
@@ -372,14 +373,13 @@ mod job {
             u32::MAX => Err(io::Error::last_os_error()),
             // It was running already, and may have started something outside its job.
             0 => Err(interfered()),
-            1 => Ok(()),
-            // It never ran either, and another program has suspended it too.
-            _ => let_go(child, thread_id),
+            1 => Ok(None),
+            // It never ran either.
+            _ => Ok(Some(thread_id)),
         }
     }
 
-    /// How long another program may keep a new tool suspended. The caller can hold locks that
-    /// the window waits for, so not long.
+    /// How long another program may keep a new tool suspended.
     const HELD_FOR: Duration = Duration::from_millis(500);
 
     /// Waits for another program to let go of a tool that Claws itself has let go of already.
@@ -388,17 +388,18 @@ mod job {
     ///
     /// Only looks. Claws has undone its own suspension and never undoes another program's; a
     /// tool that is still suspended after a while is refused, and so ended.
-    fn let_go(child: &Child, thread: u32) -> io::Result<()> {
+    pub fn let_go(child: &Child, thread: u32) -> io::Result<()> {
         let process = HANDLE(child.raw_handle().ok_or(io::ErrorKind::NotFound)?);
         let began = Instant::now();
-        loop {
+        let ended = || unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
+        // One that has ended was stopped, or has run already. Its exit code says the rest.
+        while !ended() {
             match threads(process) {
-                // Without that thread, it has run and ended.
                 Ok(threads) if threads.iter().all(|t| t.ThreadId != thread || t.SuspendCount == 0) => break,
                 Ok(_) => {}
-                // An ending process cannot be looked at. Its exit code says the rest.
-                Err(_) if unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 => break,
-                Err(error) => return Err(error),
+                // A process cannot be looked at while it ends.
+                Err(error) if began.elapsed() >= HELD_FOR => return Err(error),
+                Err(_) => {}
             }
             if began.elapsed() >= HELD_FOR {
                 return Err(interfered());
@@ -594,7 +595,11 @@ mod job {
         command.spawn()
     }
 
-    pub fn resume(_child: &Child) -> io::Result<()> {
+    pub fn resume(_child: &Child) -> io::Result<Option<u32>> {
+        Ok(None)
+    }
+
+    pub fn let_go(_child: &Child, _thread: u32) -> io::Result<()> {
         Ok(())
     }
 
@@ -692,6 +697,27 @@ pub(crate) mod tests {
             let mut inside = Default::default();
             unsafe { IsProcessInJob(self.handle(), Some(tree.0.job.handle()), &mut inside) }.unwrap();
             inside.as_bool()
+        }
+    }
+
+    /// Another program's suspension of a new tool's only thread, until this is dropped.
+    pub(crate) struct Hold(OwnedHandle);
+
+    impl Hold {
+        pub(crate) fn on(tree: &ProcessTree) -> Self {
+            use windows::Win32::System::Threading::{OpenThread, SuspendThread, PROCESS_ALL_ACCESS, THREAD_SUSPEND_RESUME};
+            let [pid] = tree.process_ids().try_into().unwrap();
+            let process = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_ALL_ACCESS, false, pid).unwrap().0) };
+            let [thread] = job::threads(HANDLE(process.as_raw_handle())).unwrap().try_into().unwrap();
+            let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME, false, thread.ThreadId).unwrap().0) };
+            assert_ne!(unsafe { SuspendThread(HANDLE(thread.as_raw_handle())) }, u32::MAX);
+            Self(thread)
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            unsafe { windows::Win32::System::Threading::ResumeThread(HANDLE(self.0.as_raw_handle())) };
         }
     }
 
