@@ -148,9 +148,16 @@ fn unreachable_file(error: &std::io::Error) -> AppError {
 pub fn shell_can_parse(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{SHParseDisplayName, ILFree};
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
+        // Without one of its own, this thread borrows the apartment of another. If that was the last
+        // one and ends, Windows unloads libraries that the Shell is still running here. This fails
+        // only on a thread that has an apartment of the other kind, which does as well.
+        let _apartment = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok().then(|| Apartment);
         let mut pidl = std::ptr::null_mut();
         let result = SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None);
         if !pidl.is_null() { ILFree(Some(pidl)); }
