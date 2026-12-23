@@ -52,9 +52,10 @@ pub struct AppState {
     pub workers: AtomicUsize,
     /// Settings saves begun and not yet on disk; shutdown waits for them (bounded).
     pub settings_saves: AtomicUsize,
-    /// Jobs with a live worker; `pump` never gives a job a second one (a pause and resume
-    /// can requeue it while the first still waits). Leaf lock, taken inside `jobs`.
-    pub live_jobs: Mutex<HashSet<String>>,
+    /// Jobs with a live worker, and the attempt it was given. `pump` never gives a job a second
+    /// one (a pause and resume can requeue it while the first still waits), and nobody deletes the
+    /// work folder of that attempt. Leaf lock, taken inside `jobs`.
+    pub live_jobs: Mutex<HashMap<String, u32>>,
     /// Running link lookups (probe id → process tree), so shutdown can stop them.
     pub probes: Mutex<HashMap<u64, crate::owned_process::ProcessTree>>,
     /// The last few lookups, for the link cache.
@@ -120,7 +121,7 @@ impl AppState {
             shutting_down: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
             settings_saves: AtomicUsize::new(0),
-            live_jobs: Mutex::new(HashSet::new()),
+            live_jobs: Mutex::new(HashMap::new()),
             probes: Mutex::new(HashMap::new()),
             recent_probes: Mutex::new(Vec::new()),
             start_hidden: AtomicBool::new(start_hidden),

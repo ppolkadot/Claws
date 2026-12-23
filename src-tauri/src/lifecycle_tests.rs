@@ -3213,13 +3213,12 @@ fn a_worker_of_a_cancelled_attempt_never_runs_its_tool() {
             downloader::resume(t.handle(), &id);
         }
         let old = t.out.join(crate::download_files::WORK_DIR).join(crate::download_files::folder_name(&id, 0));
-        let (app, job, folder) = (t.handle().clone(), id.clone(), old.clone());
+        let (app, job) = (t.handle().clone(), id.clone());
         let (settled, done) = std::sync::mpsc::channel();
         crate::test_points::at(point, &id, move || {
             // Not on this thread: the runtime keeps what a worker of its own starts for that worker.
             let presses = std::thread::spawn(move || {
                 downloader::cancel(&app, &job);
-                wait_until("the old folder to go", || !folder.exists());
                 downloader::resume(&app, &job);
                 wait_until("the retry", || app.state::<AppState>().jobs.lock().unwrap().iter().any(|j| j.id == job && j.status == JobStatus::Queued));
             });
@@ -3392,7 +3391,6 @@ fn a_cancel_whose_save_took_too_long_is_remembered_by_the_queue() {
 /// the queue. Nothing but that worker knows of the folder.
 #[test]
 fn a_folder_opened_after_a_cancel_is_remembered_when_the_queue_cannot_be_saved() {
-    // The last had a folder from an earlier start, which the cancel deletes and forgets.
     for way in ["tried again", "removed", "cancelled"] {
         let Some((t, disk)) = with_slow_queue("retired-slow-save") else { return };
         t.state().settings.lock().unwrap().max_concurrent = 1;
@@ -3401,13 +3399,7 @@ fn a_folder_opened_after_a_cancel_is_remembered_when_the_queue_cannot_be_saved()
         let id = t.enqueue("https://fixture.invalid/hang/retired");
         let name = crate::download_files::folder_name(&id, 0);
         let folder = t.out.join(crate::download_files::WORK_DIR).join(&name);
-        if way == "cancelled" {
-            downloader::pause(t.handle(), &id);
-            let (workspace, _) = crate::download_files::open_workspace(&t.out, &id, 0).unwrap();
-            t.state().jobs.lock().unwrap().iter_mut().find(|job| job.id == id).unwrap().workspace = Some(workspace);
-            downloader::resume(t.handle(), &id);
-        }
-        let (app, job, old) = (t.handle().clone(), id.clone(), folder.clone());
+        let (app, job) = (t.handle().clone(), id.clone());
         let (arrived, there) = std::sync::mpsc::channel();
         let (go, going) = std::sync::mpsc::channel::<()>();
         crate::test_points::at("preparing", &id, move || {
@@ -3418,12 +3410,7 @@ fn a_folder_opened_after_a_cancel_is_remembered_when_the_queue_cannot_be_saved()
                     downloader::cancel(&app, &job);
                     downloader::resume(&app, &job);
                 }
-                _ => {
-                    downloader::cancel(&app, &job);
-                    wait_until("the old folder to go", || !old.exists());
-                    let settled = || app.state::<AppState>().jobs.lock().unwrap().iter().any(|j| j.id == job && !j.cancel_requested);
-                    wait_until("the cancel to be settled", || settled() && app.state::<AppState>().pending_cleanup.lock().unwrap().is_empty());
-                }
+                _ => downloader::cancel(&app, &job),
             });
             presses.join().unwrap();
             arrived.send(()).unwrap();
@@ -3442,6 +3429,120 @@ fn a_folder_opened_after_a_cancel_is_remembered_when_the_queue_cannot_be_saved()
         let _t = t.restart();
         wait_until(&format!("the folder to go ({way})"), || !folder.exists());
     }
+}
+
+/// Claws ended after the worker of a cancelled download recorded its folder, and before the queue
+/// was saved: there the download is still paused. It goes on in that folder.
+#[test]
+fn a_start_does_not_delete_the_recorded_folder_of_a_download_that_goes_on() {
+    let Some((ended, disk)) = with_slow_queue("goes-on") else { return };
+    ended.state().settings.lock().unwrap().max_concurrent = 1;
+    let blocker = ended.enqueue("https://fixture.invalid/hang/blocker");
+    ended.wait_job(&blocker, running, "the first download to run");
+    let id = ended.enqueue("https://fixture.invalid/hang/goes-on");
+    downloader::pause(ended.handle(), &id);
+    let saved = || ended.saved_queue().into_iter().filter(|job| job.id == id).collect::<Vec<_>>();
+    wait_until("the pause to be saved", || saved().iter().any(|job| job.status == JobStatus::Paused));
+    let slow = disk.lock().unwrap();
+    let (app, job) = (ended.handle().clone(), id.clone());
+    crate::test_points::at("preparing", &id, move || {
+        downloader::cancel(&app, &job);
+        Ok(())
+    });
+    downloader::resume(ended.handle(), &id);
+    downloader::pause(ended.handle(), &blocker);
+    let name = crate::download_files::folder_name(&id, 0);
+    let folder = ended.out.join(crate::download_files::WORK_DIR).join(&name);
+    let records = || std::fs::read_to_string(ended.dir.join("cleanup.json")).unwrap_or_default();
+    wait_until("the folder to be recorded", || records().contains(&name));
+    assert!(folder.exists());
+    let queue = saved();
+    assert!(queue.iter().all(|job| job.status == JobStatus::Paused && job.workspace.is_none()), "{queue:?}");
+
+    // The next start. The first one can do nothing more, as it never gets to save its queue.
+    let (dir, _) = TestApp::folders("goes-on-next").unwrap();
+    let t = TestApp::with_data(dir, ended.out.clone(), Vec::new());
+    std::fs::write(t.dir.join("cleanup.json"), records()).unwrap();
+    *t.state().pending_cleanup.lock().unwrap() = serde_json::from_str(&records()).unwrap();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup at start", &t.dir.to_string_lossy(), move || {
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let start = downloader::restore_queue(t.handle(), queue);
+    downloader::resume(t.handle(), &id);
+    t.wait_job(&id, running, "the download to run");
+    downloader::pause(t.handle(), &id);
+    t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause");
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    assert_eq!(part_file(&folder), b"partial");
+    go.send(()).unwrap();
+    start.join().unwrap();
+    assert!(folder.exists(), "the start deleted the folder of a paused download");
+    assert_eq!(part_file(&folder), b"partial");
+    downloader::resume(t.handle(), &id);
+    t.wait_job(&id, |job| running(job) && job.downloaded_bytes == Some(14), "the download to go on where it was");
+    // It is over with a cancel, and so is the record.
+    downloader::cancel(t.handle(), &id);
+    wait_until("the folder to go", || !folder.exists());
+    wait_until("the record to go", || t.state().pending_cleanup.lock().unwrap().is_empty());
+    drop(slow);
+}
+
+/// The cleanup of a cancel ends only after the worker has opened the folder again and could not
+/// save the queue. The record is all that remembers that folder.
+#[test]
+fn a_cleanup_that_ends_late_does_not_forget_a_folder_opened_again() {
+    let Some((t, disk)) = with_slow_queue("late-cleanup") else { return };
+    t.state().settings.lock().unwrap().max_concurrent = 1;
+    let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+    t.wait_job(&blocker, running, "the first download to run");
+    let id = t.enqueue("https://fixture.invalid/hang/late");
+    downloader::pause(t.handle(), &id);
+    let (workspace, _) = crate::download_files::open_workspace(&t.out, &id, 0).unwrap();
+    t.state().jobs.lock().unwrap().iter_mut().find(|job| job.id == id).unwrap().workspace = Some(workspace.clone());
+    let (deleted, seen) = std::sync::mpsc::channel();
+    let (end, ending) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup ending", &id, move || {
+        let _ = deleted.send(());
+        let _ = ending.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let (app, job) = (t.handle().clone(), id.clone());
+    let (arrived, there) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("preparing", &id, move || {
+        // Not on this thread: the runtime keeps what a worker of its own starts for that worker.
+        let press = app.clone();
+        let pressed = job.clone();
+        std::thread::spawn(move || downloader::cancel(&press, &pressed)).join().unwrap();
+        wait_until("the cancel to be recorded", || !app.state::<AppState>().jobs.lock().unwrap().iter().any(|j| j.id == job && j.cancel_requested));
+        // It deletes nothing while there is a worker, and would be here by then.
+        let _ = arrived.send(seen.recv_timeout(Duration::from_millis(1500)).is_ok());
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let (settling, settled) = std::sync::mpsc::channel();
+    crate::test_points::at("settling", &id, move || {
+        let _ = settling.send(());
+        Ok(())
+    });
+    downloader::resume(t.handle(), &id);
+    downloader::pause(t.handle(), &blocker);
+    let early = there.recv_timeout(ARRIVES).unwrap();
+    let slow = disk.lock().unwrap();
+    go.send(()).unwrap();
+    settled.recv_timeout(ARRIVES).unwrap();
+    std::thread::sleep(Duration::from_millis(700)); // the worker has recorded it by then
+    drop(end);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(workspace.path.exists());
+    let name = crate::download_files::folder_name(&id, 0);
+    assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains(&name), "nothing remembers the folder (deleted while a worker had it: {early})");
+    assert!(!early, "deleted while a worker had it");
+    drop(slow);
+    let _t = t.restart();
+    wait_until("the folder to go", || !workspace.path.exists());
 }
 
 /// How often the user was told that this file was left where it is.

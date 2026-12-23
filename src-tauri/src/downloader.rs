@@ -537,8 +537,9 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     // Claim all recovery jobs before returning: Resume/pump cannot start another
     // worker for one while its identity is being checked in the background.
     for (id, _) in &recovered {
-        let workspace = find_job(app, id).and_then(|j| j.workspace);
-        state.live_jobs.lock().unwrap().insert(id.clone());
+        let job = find_job(app, id);
+        state.live_jobs.lock().unwrap().insert(id.clone(), job.as_ref().map_or(0, |j| j.attempt));
+        let workspace = job.and_then(|j| j.workspace);
         state.running.lock().unwrap().insert(id.clone(), Running {
             process: None, intent: Intent::None, cleanup: Vec::new(), workspace,
         });
@@ -603,8 +604,10 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
                 }
             }
             state.running.lock().unwrap().remove(&id);
+            let attempt = slot.attempt;
             drop(slot);
             pump(&app);
+            clean_up_after(&app, &id, attempt, None);
         }
         for item in cleanup {
             cleanup_when_recorded(&app, item);
@@ -739,13 +742,15 @@ fn options_key(options: &DownloadOptions) -> String {
 struct WorkerSlot {
     app: AppHandle,
     id: String,
+    attempt: u32,
     claimed: bool,
 }
 
 impl WorkerSlot {
     /// For a job that has just been entered in `live_jobs`, and a worker that has been counted.
     fn new(app: &AppHandle, id: &str) -> Self {
-        Self { app: app.clone(), id: id.to_string(), claimed: true }
+        let attempt = app.state::<AppState>().live_jobs.lock().unwrap().get(id).copied().unwrap_or_default();
+        Self { app: app.clone(), id: id.to_string(), attempt, claimed: true }
     }
 
     /// Gives the job up, once: after that, an entry in `live_jobs` is the claim of a later worker.
@@ -793,14 +798,14 @@ pub fn pump(app: &AppHandle) {
                 // The job moved to the top most recently goes first; otherwise list order.
                 // (`min_by_key` keeps the first of equals, which `max_by_key` would not.)
                 jobs.iter_mut()
-                    .filter(|j| j.status == JobStatus::Queued && !live.contains(&j.id))
+                    .filter(|j| j.status == JobStatus::Queued && !live.contains_key(&j.id))
                     .min_by_key(|j| std::cmp::Reverse(j.priority))
                     .map(|job| {
                         job.status = JobStatus::Downloading;
                         job.error = None;
                         job.stage = None;
                         job.revision = next_revision(&state);
-                        live.insert(job.id.clone());
+                        live.insert(job.id.clone(), job.attempt);
                         job.clone()
                     })
             }
@@ -1248,6 +1253,29 @@ fn report_partials(app: &AppHandle, files: &[String]) -> bool {
     true
 }
 
+/// Whether a download still uses this work folder: it can go on in that attempt, or a worker that
+/// was given the attempt may open the folder, also again. Once this is false, it stays false, as an
+/// attempt that is over never runs again. Only then may the folder be deleted, and a record of it go.
+fn in_use(app: &AppHandle, id: &str, workspace: &WorkspaceRef) -> bool {
+    // In this order: a worker is given an attempt only while it can go on.
+    let goes_on = find_job(app, id).is_some_and(|job| job.attempt == workspace.attempt && !matches!(job.status, JobStatus::Completed | JobStatus::Cancelled));
+    goes_on || app.state::<AppState>().live_jobs.lock().unwrap().get(id) == Some(&workspace.attempt)
+}
+
+/// For a worker that has just given up its claim: deletes what it leaves, and what others recorded
+/// while the folder was in use. They leave their record before they look, so nothing falls between.
+/// Blocking.
+fn clean_up_after(app: &AppHandle, id: &str, attempt: u32, left: Option<PendingCleanup>) {
+    let mut items: Vec<PendingCleanup> = {
+        let pending = app.state::<AppState>().pending_cleanup.lock().unwrap().clone();
+        pending.into_iter().filter(|item| item.job_id == id && Some(item) != left.as_ref() && item.workspace.as_ref().is_some_and(|w| w.attempt == attempt)).collect()
+    };
+    items.retain(|item| item.workspace.as_ref().is_some_and(|workspace| !in_use(app, id, workspace)));
+    for item in left.into_iter().chain(items) {
+        cleanup_when_recorded(app, item);
+    }
+}
+
 /// Deletes a job's leftovers now. If Windows still holds a file, the cleanup is saved
 /// and retried at the next start rather than reported as done.
 fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
@@ -1255,6 +1283,10 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
     if item.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace)) {
         // Its record stays, and the next start deletes it.
         notify(app, "Something a cancelled download started could not be stopped and may still be running. Its unfinished files will be removed the next time Claws starts.");
+        return false;
+    }
+    if item.workspace.as_ref().is_some_and(|workspace| in_use(app, &item.job_id, workspace)) {
+        // Its record stays: the worker comes back to it, or whoever ends the download.
         return false;
     }
     // What this leaves undone.
@@ -1276,6 +1308,8 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
         Ok(()) => left.workspace = None,
         Err(e) => notify(app, format!("Claws could not remove the unfinished files of a cancelled download yet ({e}). It will try again the next time it starts.")),
     }
+    #[cfg(test)]
+    let _ = crate::test_points::reached("cleanup ending", &item.job_id);
     let removed = left.is_empty();
     let changed = {
         let mut pending = state.pending_cleanup.lock().unwrap();
@@ -1309,12 +1343,7 @@ fn cleanup_save_error(detail: impl std::fmt::Display) -> AppError {
 
 /// Retries the recorded cleanups of an earlier session, which could not finish because a file was
 /// still in use or because Claws ended.
-pub fn retry_pending_cleanup(app: &AppHandle, mut items: Vec<PendingCleanup>) {
-    let state = app.state::<AppState>();
-    // One removed just now is recorded already, and its worker is still ending its tool: that
-    // worker cleans up after it.
-    let live = state.live_jobs.lock().unwrap().clone();
-    items.retain(|item| !live.contains(&item.job_id));
+pub fn retry_pending_cleanup(app: &AppHandle, items: Vec<PendingCleanup>) {
     for item in items {
         cleanup_now(app, item);
     }
@@ -2504,10 +2533,12 @@ async fn run_job(mut slot: WorkerSlot) {
         publish(&app, &id, &mut outcome).await;
     }
 
-    finish(&app, &id, outcome).await;
+    let left = finish(&app, &id, outcome).await;
     // Free the job before pumping, so a resume that arrived meanwhile can start it.
     slot.release();
     pump(&app);
+    let (handle, attempt) = (app.clone(), slot.attempt);
+    let _ = tokio::task::spawn_blocking(move || clean_up_after(&handle, &id, attempt, left)).await;
 }
 
 /// Final status for a job whose process exited. Success always wins, so a pause or
@@ -2622,14 +2653,15 @@ fn settle(app: &AppHandle, id: &str, entry: Option<Running>, outcome: &Outcome, 
     Settled { cancelled, completed, job: find_job(app, id) }
 }
 
-async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
+/// Settles the job, and returns what is to be deleted once the worker has given up its claim.
+async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) -> Option<PendingCleanup> {
     let state = app.state::<AppState>();
     #[cfg(test)]
     let _ = crate::test_points::reached("settling", id);
     // Cancelled before its tool ran, which it then did not, and maybe tried again since; or removed.
-    // Nobody could ask this worker, so nothing here settles that. The cancel may have deleted the
-    // folder before it was opened again, and forgotten it. So it is recorded here, whether or not
-    // the queue can be saved now.
+    // Nobody could ask this worker, so nothing below settles that, and the queue may not name the
+    // folder. So it is recorded here, whether or not the queue can be saved now, and deleted once
+    // the worker has given up its claim.
     let retired = outcome.workspace.take_if(|folder| {
         let unasked = !state.running.lock().unwrap().contains_key(id);
         match find_job(app, id) {
@@ -2639,9 +2671,8 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     });
     if retired.is_some() {
         let item = PendingCleanup { job_id: id.to_string(), workspace: retired, legacy: Vec::new() };
-        let (handle, record) = (app.clone(), item.clone());
-        let _ = tokio::task::spawn_blocking(move || remember_cleanup(&handle, &record)).await;
-        spawn_cleanup(app, item);
+        let handle = app.clone();
+        let _ = tokio::task::spawn_blocking(move || remember_cleanup(&handle, &item)).await;
     }
     // Library first, then the queue, then the work folder: a crash between any two leaves
     // a record that completes the job at the next start.
@@ -2682,19 +2713,21 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
         // The process tree is gone, but Windows may release its handles a moment later;
         // `remove_workspace` retries, and a folder still in use is retried at next start.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let app = app.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_when_recorded(&app, item)).await;
+        Some(item)
     } else {
         match flush_queue_async(app).await {
             // In the Library, and retired from the queue: only the marker and disposable
             // leftovers remain in the work folder.
             Ok(()) if outcome.success && !outcome.keep_workspace => {
                 let workspace = completed.as_ref().and_then(|j| j.workspace.clone()).or(outcome.workspace);
-                spawn_cleanup(app, PendingCleanup { job_id: id.to_string(), workspace, legacy: Vec::new() });
+                Some(PendingCleanup { job_id: id.to_string(), workspace, legacy: Vec::new() })
             }
-            Ok(()) => {}
+            Ok(()) => None,
             // The queue still has the job; its work folder stays for the next start.
-            Err(e) => notify(app, e.to_string()),
+            Err(e) => {
+                notify(app, e.to_string());
+                None
+            }
         }
     }
 }
@@ -2763,7 +2796,7 @@ pub(crate) mod tests {
     /// give it. Whether it ended in time.
     fn run_here(t: &crate::lifecycle_tests::TestApp, id: &str) -> bool {
         let (app, id) = (t.handle().clone(), id.to_string());
-        t.state().live_jobs.lock().unwrap().insert(id.clone());
+        t.state().live_jobs.lock().unwrap().insert(id.clone(), 0);
         t.state().workers.fetch_add(1, Ordering::SeqCst);
         let slot = WorkerSlot::new(&app, &id);
         tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(slot)).await }).is_ok()
@@ -3453,7 +3486,7 @@ pub(crate) mod tests {
         t.wait_job(&id, |j| j.status == JobStatus::Downloading && j.downloaded_bytes.is_some(), "the download to run");
         stop(t.handle(), &id);
         t.wait_job(&id, |j| j.status == stopped, "the stop to settle");
-        wait_until("the worker to finish", || !t.state().live_jobs.lock().unwrap().contains(&id));
+        wait_until("the worker to finish", || !t.state().live_jobs.lock().unwrap().contains_key(&id));
         let before = t.job(&id).unwrap();
         assert_eq!(before.downloaded_bytes, Some(7));
 
