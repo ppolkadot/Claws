@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use serde::Serialize;
 use tauri::{Manager, State};
 
@@ -169,33 +171,81 @@ pub struct SavedSettings {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-    mut settings: Settings,
-) -> Result<SavedSettings> {
-    // The interface always edits current-format settings.
-    settings.schema_version = crate::settings::SETTINGS_SCHEMA;
-    // The remembered conversion speeds are the backend's own: a save from a window that read
-    // them earlier must not bring back an older measurement.
-    let settings = store::save_transaction(&state.settings_path(), || {
-        settings.workshop_speeds = state.settings.lock().unwrap().workshop_speeds.clone();
-        settings.validate()?;
-        Ok(settings)
-    }, |next| *state.settings.lock().unwrap() = next.clone())?;
-
-    window::apply_theme(&window, &settings.theme);
-    let warnings: Vec<String> = [
-        window::apply_backdrop(&window, &settings.backdrop).err(),
-        desktop::apply(&app, &settings),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+pub async fn save_settings(app: AppHandle, window: WebviewWindow, settings: Settings) -> Result<SavedSettings> {
+    let settings = persist_settings(&app, settings).await?;
     downloader::pump(&app);
+    let handle = app.clone();
+    let warning = apply_current_settings(&app, move |current| {
+        window::apply_theme(&window, &current.theme);
+        let warnings: Vec<String> = [
+            window::apply_backdrop(&window, &current.backdrop).err(),
+            desktop::apply(&handle, current),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!warnings.is_empty()).then(|| warnings.join(" "))
+    })
+    .await;
     Ok(SavedSettings { settings, warning })
+}
+
+/// Checks the settings, saves them and puts them in force. All of it runs on a blocking
+/// thread: the save waits for every other JSON write and for the disk, and a cookies file
+/// can be on a slow network drive.
+pub(crate) async fn persist_settings(app: &AppHandle, mut settings: Settings) -> Result<Settings> {
+    let app = app.clone();
+    let saving = SettingsSave::begin(&app);
+    let saved = tokio::task::spawn_blocking(move || {
+        let _saving = saving;
+        // The interface always edits current-format settings.
+        settings.schema_version = crate::settings::SETTINGS_SCHEMA;
+        settings.validate()?;
+        let state = app.state::<AppState>();
+        // The remembered conversion speeds are the backend's own: a save from a window that
+        // read them earlier must not bring back an older measurement.
+        store::save_transaction(&state.settings_path(), || {
+            settings.workshop_speeds = state.settings.lock().unwrap().workshop_speeds.clone();
+            Ok(settings)
+        }, |next| *state.settings.lock().unwrap() = next.clone())
+    })
+    .await;
+    saved.map_err(|e| AppError::msg(format!("Claws could not save your settings ({e}).")))?
+}
+
+/// Runs `effects` on the main thread, which owns the window, the tray icon and the shortcut,
+/// and returns what could not be applied. They get the settings in force at that moment, not
+/// the ones the caller saved: if saves ever overlap, the last effects to run still match the
+/// last save. No lock is held while they run, and no thread waits for them.
+pub(crate) async fn apply_current_settings(
+    app: &AppHandle,
+    effects: impl FnOnce(&Settings) -> Option<String> + Send + 'static,
+) -> Option<String> {
+    let (done, applied) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let current = handle.state::<AppState>().settings.lock().unwrap().clone();
+        let _ = done.send(effects(&current));
+    })
+    .ok()?;
+    // Dropped unrun only when Claws is quitting.
+    applied.await.ok().flatten()
+}
+
+/// A settings save that has begun; quitting waits for it (bounded).
+pub(crate) struct SettingsSave(AppHandle);
+
+impl SettingsSave {
+    pub(crate) fn begin(app: &AppHandle) -> Self {
+        app.state::<AppState>().settings_saves.fetch_add(1, Ordering::SeqCst);
+        Self(app.clone())
+    }
+}
+
+impl Drop for SettingsSave {
+    fn drop(&mut self) {
+        self.0.state::<AppState>().settings_saves.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[tauri::command]

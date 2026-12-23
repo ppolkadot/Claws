@@ -2009,3 +2009,168 @@ fn a_playlist_saved_into_a_folder_is_numbered_published_there_and_never_overwrit
     t.wait_job(&id, |j| j.status == JobStatus::Completed, "the flat download");
     assert_eq!(std::fs::read(t.out.join("gamma.mp4")).unwrap(), b"merged");
 }
+
+/// Another save on a slow disk: the store's write lock stays taken until this is dropped.
+struct SlowStore {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SlowStore {
+    fn hold(dir: &Path) -> Self {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered, holding) = std::sync::mpsc::channel();
+        let path = dir.join("slow.json");
+        let writer = std::thread::spawn(move || {
+            crate::store::save_snapshot(&path, || {
+                entered.send(()).unwrap();
+                // Ends when the test lets go; the limit keeps a failing test short.
+                let _ = released.recv_timeout(Duration::from_secs(3));
+                0
+            })
+            .unwrap();
+        });
+        holding.recv().unwrap();
+        Self { release: Some(release), writer: Some(writer) }
+    }
+}
+
+impl Drop for SlowStore {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let _ = self.writer.take().unwrap().join();
+    }
+}
+
+fn settings_app(tag: &str) -> TestApp {
+    let dir = temp_dir(tag);
+    let out = dir.join("out");
+    TestApp::with_data(dir, out, Vec::new())
+}
+
+fn with_theme(t: &TestApp, theme: &str) -> Settings {
+    Settings { theme: theme.into(), ..t.state().settings.lock().unwrap().clone() }
+}
+
+fn saved_settings(t: &TestApp) -> Settings {
+    serde_json::from_slice(&std::fs::read(t.dir.join("settings.json")).unwrap()).unwrap()
+}
+
+fn on_one_thread<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(work)
+}
+
+#[test]
+fn a_settings_save_behind_a_slow_disk_leaves_its_thread_free() {
+    let t = settings_app("settings-slow");
+    let slow = SlowStore::hold(&t.dir);
+    on_one_thread(async {
+        let mut save = std::pin::pin!(crate::commands::persist_settings(t.handle(), with_theme(&t, "dark")));
+        let early = tokio::time::timeout(Duration::from_millis(150), &mut save).await;
+        assert!(early.is_err(), "the save finished, or held its thread, while another save had the disk");
+        assert_eq!(t.state().settings.lock().unwrap().theme, "system", "in force before it was saved");
+        drop(slow);
+        assert_eq!(save.await.unwrap().theme, "dark");
+    });
+    assert_eq!(t.state().settings.lock().unwrap().theme, "dark");
+    assert_eq!(saved_settings(&t).theme, "dark");
+}
+
+#[test]
+fn refused_settings_are_reported_without_waiting_for_other_saves() {
+    let t = settings_app("settings-refused");
+    let slow = SlowStore::hold(&t.dir);
+    let refused = Settings { filename_template: " ".into(), ..with_theme(&t, "dark") };
+    let result = on_one_thread(async {
+        tokio::time::timeout(Duration::from_secs(1), crate::commands::persist_settings(t.handle(), refused)).await
+    });
+    assert!(slow.writer.as_ref().is_some_and(|writer| !writer.is_finished()), "the check waited for the other save");
+    assert!(result.expect("the check waited for the other save").is_err());
+    drop(slow);
+    assert_eq!(t.state().settings.lock().unwrap().theme, "system");
+    assert!(!t.dir.join("settings.json").exists());
+}
+
+#[test]
+fn overlapping_settings_writers_lose_nothing_and_disk_matches_memory() {
+    let t = settings_app("settings-overlap");
+    let slow = SlowStore::hold(&t.dir);
+    on_one_thread(async {
+        let light = crate::commands::persist_settings(t.handle(), with_theme(&t, "light"));
+        let dark = crate::commands::persist_settings(t.handle(), with_theme(&t, "dark"));
+        let handle = t.handle().clone();
+        let speed = tokio::task::spawn_blocking(move || crate::workshop::remember_speed(&handle.state::<AppState>(), "mp4-1080", 2.5));
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(slow);
+        };
+        let (light, dark, speed, ()) = tokio::join!(light, dark, speed, release);
+        light.unwrap();
+        dark.unwrap();
+        speed.unwrap();
+    });
+    let current = t.state().settings.lock().unwrap().clone();
+    assert_eq!(current.workshop_speeds.get("mp4-1080"), Some(&2.5), "a save brought back the older speeds");
+    assert_eq!(serde_json::to_value(saved_settings(&t)).unwrap(), serde_json::to_value(&current).unwrap());
+}
+
+#[test]
+fn settings_take_effect_on_the_main_thread_with_no_lock_held_and_never_go_back() {
+    let (ready, app) = std::sync::mpsc::channel();
+    let dir = temp_dir("settings-effects");
+    let data = dir.clone();
+    let main = std::thread::spawn(move || {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let writer = downloader::start_queue_writer(app.handle());
+        app.manage(AppState::new(data, Settings::default(), Vec::new(), Vec::new(), writer, false));
+        tauri::WebviewWindowBuilder::new(app.handle(), "main", Default::default()).build().unwrap();
+        ready.send(app.handle().clone()).unwrap();
+        // Runs until the last window is gone.
+        app.run(|_, _| {});
+    });
+    let app = app.recv().unwrap();
+    let applied = tauri::async_runtime::block_on(async {
+        // A later save is already in force by the time the first one's effects run.
+        app.state::<AppState>().settings.lock().unwrap().theme = "dark".into();
+        let handle = app.clone();
+        crate::commands::apply_current_settings(&app, move |settings| {
+            let free = handle.state::<AppState>().settings.try_lock().is_ok();
+            Some(format!("{:?} {free} {}", std::thread::current().id(), settings.theme))
+        })
+        .await
+    });
+    assert_eq!(applied, Some(format!("{:?} true dark", main.thread().id())));
+    app.get_webview_window("main").unwrap().destroy().unwrap();
+    main.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn quitting_waits_for_a_settings_save_that_has_begun() {
+    let t = settings_app("settings-quit");
+    let slow = SlowStore::hold(&t.dir);
+    let (app, next) = (t.handle().clone(), with_theme(&t, "dark"));
+    let save = tauri::async_runtime::spawn(async move { crate::commands::persist_settings(&app, next).await.map(|_| ()) });
+    std::thread::sleep(Duration::from_millis(100));
+    let app = t.handle().clone();
+    let quit = std::thread::spawn(move || {
+        downloader::shutdown(&app);
+        let theme = app.state::<AppState>().settings.lock().unwrap().theme.clone();
+        theme
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    drop(slow);
+    assert_eq!(quit.join().unwrap(), "dark", "Claws quit before the save finished");
+    assert_eq!(saved_settings(&t).theme, "dark");
+    tauri::async_runtime::block_on(save).unwrap().unwrap();
+
+    // Wherever the save is: here it has not even reached the store.
+    let t = settings_app("settings-quit-early");
+    let save = crate::commands::SettingsSave::begin(t.handle());
+    let app = t.handle().clone();
+    let quit = std::thread::spawn(move || downloader::shutdown(&app));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!quit.is_finished(), "Claws quit before the save finished");
+    drop(save);
+    quit.join().unwrap();
+}

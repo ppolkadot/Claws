@@ -1,4 +1,4 @@
-import { api, type ProbeResult } from "../api";
+import type { ProbeResult } from "../api";
 import type { EstimateRun } from "../download-estimates";
 import { describeEnqueue, remainingItems, selectable, type BatchRow } from "../download-input";
 import { folderName, itemNoun } from "../format";
@@ -50,7 +50,7 @@ export function mountBatch(session: BatchSession, deps: BatchDeps): BatchView {
     const options = batchOptions(session.choices);
     const sending = store.links.enqueue(async (items) => {
       // No link-cache source: the cache records one looked-up link per call.
-      const added = await api.enqueue(items, options, null);
+      const added = await store.enqueue(items, options, null);
       // Usually already applied from the jobs-added event; the revisions make this a no-op.
       store.addJobs(added);
       return added;

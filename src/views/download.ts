@@ -654,7 +654,7 @@ export const mountDownload: MountView = (container, ctx) => {
     try {
       store.previews.adding(sent.url); // a view left from here is not shown as new on a return
       const origin = match?.track ? { kind: "spotifyYouTube" as const, spotifyUrl: match.track.url, spotifyTitle: match.track.title, spotifyArtists: [...match.track.artists] } : null;
-      const added = await api.enqueue(items.map((item) => ({ ...item, matchOrigin: origin })), currentOptions(), spotify ? sent.url : lastUrl || sent.url);
+      const added = await store.enqueue(items.map((item) => ({ ...item, matchOrigin: origin })), currentOptions(), spotify ? sent.url : lastUrl || sent.url);
       // Usually already applied from the jobs-added event; the revisions make this a no-op.
       store.addJobs(added);
       // Remembered for the next link. A Spotify match is always audio, so it says nothing

@@ -889,7 +889,7 @@ pub fn speed_key(format: MediaFormat, source_height: u32) -> String {
 }
 
 /// Remembers how fast the last conversion of this kind ran, as a multiple of real time.
-fn remember_speed(state: &AppState, key: &str, speed: f64) {
+pub(crate) fn remember_speed(state: &AppState, key: &str, speed: f64) {
     if !speed.is_finite() || speed <= 0.0 {
         return;
     }

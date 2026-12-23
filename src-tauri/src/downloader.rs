@@ -1163,8 +1163,10 @@ pub fn shutdown(app: &AppHandle) {
     crate::workshop::wait_for_export_cleanup(&state);
 
     // Bounded: a worker stuck behind a tool install cannot finish; the fix-up covers it.
+    // A settings save already begun is let through; its file is replaced whole or not at all.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while state.workers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    let busy = || state.workers.load(Ordering::SeqCst) > 0 || state.settings_saves.load(Ordering::SeqCst) > 0;
+    while busy() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
 

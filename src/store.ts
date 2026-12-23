@@ -4,6 +4,7 @@ import {
   errorMessage,
   type DownloadMode,
   type DownloadOptions,
+  type EnqueueItem,
   type HistoryItem,
   type Job,
   type JobEvent,
@@ -328,6 +329,13 @@ class Store {
     if (result.added.length > 0 || result.moved) this.emit("jobs");
     if (result.added.length > 0 || result.statusChanged) this.emit("jobStatus");
     for (const id of result.updated) this.emit("job", this.jobs.get(id));
+  }
+
+  /** Adds downloads to the queue, in call order, once any settings edit made before is saved:
+   *  the backend saves settings off its main thread, so it no longer orders the two itself. */
+  async enqueue(items: EnqueueItem[], options: DownloadOptions, source: string | null): Promise<JobsAdded<Job>> {
+    await this.flushSettings();
+    return api.enqueue(items, options, source);
   }
 
   removeJob(event: JobRemoved) {
