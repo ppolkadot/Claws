@@ -2885,12 +2885,14 @@ fn the_cleanup_at_start_does_not_carry_out_a_removal_that_could_not_be_recorded(
     });
     let start = downloader::restore_queue(t.handle(), t.saved_queue());
     t.block("cleanup.json");
-    // The start goes on while the removal is being saved, and has its list once it deletes. It
-    // cannot save that before the removal has failed.
-    let deleted = old.path.clone();
+    // The start goes on while the removal is being saved, up to the save of the queue that comes
+    // before a deletion. Nothing else can be saved until the removal has failed.
+    let app = t.handle().clone();
     crate::test_points::at("cleanup being saved", &id, move || {
+        let asked = || app.state::<AppState>().queue_revision.load(std::sync::atomic::Ordering::SeqCst);
+        let before = asked();
         go.send(()).unwrap();
-        wait_until("the start to clean up", || !deleted.exists());
+        wait_until("the start to save the queue", || asked() > before);
         Ok(())
     });
     let error = downloader::remove(t.handle(), &id).unwrap_err().to_string();
@@ -3486,6 +3488,59 @@ fn a_start_does_not_delete_the_recorded_folder_of_a_download_that_goes_on() {
     downloader::cancel(t.handle(), &id);
     wait_until("the folder to go", || !folder.exists());
     wait_until("the record to go", || t.state().pending_cleanup.lock().unwrap().is_empty());
+    drop(slow);
+}
+
+/// A start is still cleaning up when a download that went on in a recorded folder is cancelled, and
+/// the queue cannot be saved. Claws could end now, and the download would go on in that folder.
+#[test]
+fn a_start_does_not_delete_the_folder_of_a_cancel_that_is_not_saved() {
+    let Some((t, disk)) = with_slow_queue("cancel-not-saved") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/not-saved");
+    t.wait_job(&id, running, "the download to run");
+    downloader::pause(t.handle(), &id);
+    let workspace = t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause").workspace.unwrap();
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    // What a crash can leave: the folder is recorded, and the paused download does not name it.
+    let records = [downloader::PendingCleanup { job_id: id.clone(), workspace: Some(workspace.clone()), legacy: Vec::new() }];
+    std::fs::write(t.dir.join("cleanup.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+    *t.state().pending_cleanup.lock().unwrap() = records.to_vec();
+    let mut queue = downloader::list(t.handle());
+    queue[0].workspace = None;
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup at start", &t.dir.to_string_lossy(), move || {
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let start = downloader::restore_queue(t.handle(), queue);
+    downloader::resume(t.handle(), &id);
+    t.wait_job(&id, |job| running(job) && job.downloaded_bytes == Some(14), "the download to go on");
+    let goes_on = |job: &Job| job.id == id && job.status != JobStatus::Cancelled && !job.cancel_requested && job.workspace.as_ref() == Some(&workspace);
+    wait_until("the queue to name the folder", || t.saved_queue().iter().any(goes_on));
+
+    let slow = disk.lock().unwrap();
+    downloader::cancel(t.handle(), &id);
+    wait_until("the worker to give up its claim", || !t.state().live_jobs.lock().unwrap().contains_key(&id));
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Cancelled);
+    go.send(()).unwrap();
+    start.join().unwrap();
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    let queue = t.saved_queue();
+    assert!(queue.iter().any(goes_on), "{queue:?}");
+    assert!(workspace.path.exists(), "deleted while the saved queue still goes on in it");
+    assert_eq!(recorded(&t), records, "the record is what deletes it later");
+
+    // Claws ends here. The next start has the queue and the records that are on the disk.
+    let (dir, _) = TestApp::folders("cancel-not-saved-next").unwrap();
+    let next = TestApp::with_data(dir, t.out.clone(), Vec::new());
+    std::fs::copy(t.dir.join("cleanup.json"), next.dir.join("cleanup.json")).unwrap();
+    *next.state().pending_cleanup.lock().unwrap() = records.to_vec();
+    downloader::restore_queue(next.handle(), queue).join().unwrap();
+    downloader::resume(next.handle(), &id);
+    next.wait_job(&id, |job| running(job) && job.downloaded_bytes == Some(21), "the download to go on where it was");
+    // This cancel can be saved, so the folder goes.
+    downloader::cancel(next.handle(), &id);
+    wait_until("the folder to go", || !workspace.path.exists());
     drop(slow);
 }
 

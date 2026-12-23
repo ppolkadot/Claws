@@ -1276,8 +1276,10 @@ fn clean_up_after(app: &AppHandle, id: &str, attempt: u32, left: Option<PendingC
     }
 }
 
-/// Deletes a job's leftovers now. If Windows still holds a file, the cleanup is saved
-/// and retried at the next start rather than reported as done.
+/// Deletes a job's leftovers now, which must be recorded: a work folder only once nothing uses it
+/// and the queue on the disk says so too. Everything that deletes one goes through here. If Windows
+/// still holds a file, the cleanup is saved and retried at the next start rather than reported as
+/// done. Blocking.
 fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
     let state = app.state::<AppState>();
     if item.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace)) {
@@ -1285,9 +1287,17 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
         notify(app, "Something a cancelled download started could not be stopped and may still be running. Its unfinished files will be removed the next time Claws starts.");
         return false;
     }
-    if item.workspace.as_ref().is_some_and(|workspace| in_use(app, &item.job_id, workspace)) {
-        // Its record stays: the worker comes back to it, or whoever ends the download.
-        return false;
+    if let Some(workspace) = &item.workspace {
+        if in_use(app, &item.job_id, workspace) {
+            // Its record stays: the worker comes back to it, or whoever ends the download.
+            return false;
+        }
+        // Only a queue saved after that answer is sure to have it too. With an older one on the
+        // disk, a start after a crash could go on in this folder. The record stays here as well.
+        if let Err(e) = flush_queue(app) {
+            notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted."));
+            return false;
+        }
     }
     // What this leaves undone.
     let mut left = item.clone();
