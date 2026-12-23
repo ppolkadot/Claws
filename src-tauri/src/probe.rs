@@ -405,10 +405,14 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
     let _slot = ProbeSlot { state: &state, id };
     let started = {
         let mut probes = state.probes.lock().unwrap();
-        let open = !state.shutting_down.load(Ordering::SeqCst);
+        let closing = || state.shutting_down.load(Ordering::SeqCst);
+        if closing() {
+            return Err(AppError::msg("Claws is closing."));
+        }
+        // Looked at again before it runs: creating a process can take a while.
         owned_process::spawn_registered(&mut command, |tree| {
             probes.insert(id, tree);
-            open
+            !closing()
         })
     };
     let Some(mut child) = started? else {
@@ -419,7 +423,7 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
     // enormous answer nor a noisy failure can grow memory without bound.
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let stdout = tauri::async_runtime::spawn(async move {
+    let mut stdout = tauri::async_runtime::spawn(async move {
         match stdout {
             Some(stream) => bounded_io::read_capped(stream, bounded_io::MAX_METADATA).await,
             None => Ok(Vec::new()),
@@ -437,23 +441,32 @@ pub(crate) async fn run_lookup(app: &AppHandle, ytdlp: &Path, args: &[String]) -
         tokio::try_join!(
             // An oversized answer ends the read early; the process must then be stopped,
             // because nothing drains its output any more.
-            async { stdout.await.unwrap_or_else(|_| Ok(Vec::new())).map_err(drop) },
-            async { Ok(child.wait().await) },
+            async { (&mut stdout).await.unwrap_or_else(|_| Ok(Vec::new())).map_err(|_| None) },
+            async { child.wait().await.map_err(Some) },
         )
     })
     .await;
     let (stdout, status) = match finished {
-        Ok(Ok((stdout, status))) => (stdout, status?),
-        Ok(Err(())) => {
-            let _ = child.kill().await;
-            return Err(AppError::msg(format!(
-                "That link returned more information than Claws accepts ({} MB). For a very large playlist or channel, try a smaller part of it.",
-                bounded_io::MAX_METADATA / (1024 * 1024)
-            )));
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err(AppError::msg("Timed out while reading that link."));
+        Ok(Ok(finished)) => finished,
+        failed => {
+            let message = match failed {
+                // Something may still be running, and its output may never end.
+                Ok(Err(Some(e))) => format!("yt-dlp stopped unexpectedly: {e}."),
+                other => {
+                    let _ = child.kill().await;
+                    if other.is_ok() {
+                        format!(
+                            "That link returned more information than Claws accepts ({} MB). For a very large playlist or channel, try a smaller part of it.",
+                            bounded_io::MAX_METADATA / (1024 * 1024)
+                        )
+                    } else {
+                        "Timed out while reading that link.".into()
+                    }
+                }
+            };
+            stdout.abort();
+            stderr.abort();
+            return Err(AppError::msg(message));
         }
     };
     let stderr = stderr.await.unwrap_or_default();

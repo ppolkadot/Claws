@@ -550,7 +550,7 @@ fn publish_if_active(state: &AppState, partial: &Path, target: &Path) -> io::Res
 pub fn settle_for_shutdown(state: &AppState, limit: Duration) {
     stop_for_shutdown(state);
     std::thread::scope(|scope| {
-        scope.spawn(|| close_recording_window(state));
+        scope.spawn(|| close_recording_window(state, workshop_record::WINDOW_WAIT));
         wait_for_export_cleanup(state, limit);
     });
 }
@@ -592,11 +592,12 @@ fn start_recording_window(
     let mut current = run.lock().unwrap();
     if current.cancelled || shutting_down.load(Ordering::SeqCst) { return Ok(false); }
     current.window = Some((engine.to_path_buf(), title.to_owned()));
-    current.window_ordered = Some(Instant::now());
     if let Err(error) = launch() {
         current.window = None;
         return Err(error);
     }
+    // Only now: launching can take a while, and the window has its whole time to appear after it.
+    current.window_ordered = Some(Instant::now());
     Ok(true)
 }
 
@@ -1209,12 +1210,12 @@ fn recording_note(repeated: f64, motion_inconclusive: bool) -> Option<String> {
 }
 
 /// For shutdown: closes the Wallpaper Engine window a recording has open, if there is one. A
-/// window that was only just ordered is waited for, unless the export closes it itself.
-fn close_recording_window(state: &AppState) {
+/// window that was ordered less than `wait` ago is waited for, unless the export closes it itself.
+fn close_recording_window(state: &AppState, wait: Duration) {
     let window = || state.workshop.lock().unwrap().window.clone();
     let on_its_way = || {
         let run = state.workshop.lock().unwrap();
-        run.window.is_some() && run.window_ordered.is_some_and(|ordered| ordered.elapsed() < workshop_record::WINDOW_WAIT)
+        run.window.is_some() && run.window_ordered.is_some_and(|ordered| ordered.elapsed() < wait)
     };
     if let Some((engine, title)) = window() {
         while on_its_way() && !workshop_record::window_is_open(&engine, &title) {
@@ -2021,7 +2022,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             handle.state::<AppState>().workshop.lock().unwrap().window = None;
         });
-        close_recording_window(&state);
+        close_recording_window(&state, workshop_record::WINDOW_WAIT);
         assert!(started.elapsed() >= Duration::from_millis(300), "gave up on a window still on its way");
         assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
         export.join().unwrap();
@@ -2031,7 +2032,7 @@ mod tests {
         let started = Instant::now();
         let left = Duration::from_millis(300);
         state.workshop.lock().unwrap().window_ordered = Some(started.checked_sub(workshop_record::WINDOW_WAIT - left).unwrap());
-        close_recording_window(&state);
+        close_recording_window(&state, workshop_record::WINDOW_WAIT);
         assert!(started.elapsed() >= left, "gave up on a window still on its way");
         assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
         assert!(state.workshop.lock().unwrap().window.is_none());
@@ -2043,8 +2044,58 @@ mod tests {
             run.window_ordered = None;
         }
         let started = Instant::now();
-        close_recording_window(&state);
+        close_recording_window(&state, workshop_record::WINDOW_WAIT);
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(state.workshop.lock().unwrap().window.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A hidden window of this test, which stands in for Wallpaper Engine's. It is gone once it
+    /// is asked to close, or after `life`.
+    #[cfg(windows)]
+    fn hidden_window(title: &str, life: Duration) {
+        use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, PeekMessageW, MSG, PM_REMOVE, WS_POPUP}};
+        unsafe {
+            let window = CreateWindowExW(Default::default(), w!("STATIC"), &HSTRING::from(title), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let created = Instant::now();
+            while IsWindow(Some(window)).as_bool() && created.elapsed() < life {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_launch_does_not_use_up_the_wait_for_its_window() {
+        use tauri::Manager;
+        let dir = crate::download_tests::temp_dir("quit-slow-launch");
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let writer = crate::downloader::start_queue_writer(app.handle());
+        app.manage(AppState::new(dir.clone(), Default::default(), Vec::new(), Vec::new(), writer, false));
+        let state = app.state::<AppState>();
+        let engine = std::env::current_exe().unwrap();
+        let title = format!("claws-test-late-{}", uuid::Uuid::new_v4());
+        let wait = Duration::from_secs(2);
+        let launch = || {
+            std::thread::sleep(wait + Duration::from_millis(100));
+            Ok(())
+        };
+        assert!(start_recording_window(&state.workshop, &std::sync::atomic::AtomicBool::new(false), &engine, &title, launch).unwrap());
+        let late = title.clone();
+        let life = Duration::from_secs(12);
+        let window = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let appeared = Instant::now();
+            hidden_window(&late, life);
+            appeared.elapsed()
+        });
+        close_recording_window(&state, wait);
+        assert!(window.join().unwrap() < life, "the window came late and was left open");
         assert!(state.workshop.lock().unwrap().window.is_none());
         let _ = fs::remove_dir_all(dir);
     }
@@ -2694,7 +2745,7 @@ mod tests {
                 assert!(state.workshop.lock().unwrap().window.is_none(), "WindowGuard::new must not announce before open");
                 let started = Instant::now();
                 stop_for_shutdown(&state);
-                close_recording_window(&state);
+                close_recording_window(&state, workshop_record::WINDOW_WAIT);
                 *shutdown_elapsed.lock().unwrap() = Some(started.elapsed());
                 start_recording_window(&state.workshop, &state.shutting_down, &engine.exe, title, || panic!("must not launch after shutdown"))
             },

@@ -354,6 +354,13 @@ fn emit_job(app: &AppHandle, job: &Job) {
     let _ = app.emit("job-update", JobEvent::of(job));
 }
 
+/// Whether the queue is all that remembers this cancelled job's work folder: its deletion is
+/// not in cleanup.json yet. Until it is, the job stays in the saved queue, and a start that
+/// finds it there cancels it again.
+fn owes_cleanup(job: &Job) -> bool {
+    job.status == JobStatus::Cancelled && job.cancel_requested && job.workspace.is_some()
+}
+
 /// The queue file's contents: everything not finished. Called by the queue writer with
 /// the store lock held, so the revision read here is covered by the jobs it saves.
 pub fn queue_snapshot(state: &AppState) -> QueueSnapshot {
@@ -363,7 +370,7 @@ pub fn queue_snapshot(state: &AppState) -> QueueSnapshot {
         .lock()
         .unwrap()
         .iter()
-        .filter(|j| j.status != JobStatus::Completed && j.status != JobStatus::Cancelled)
+        .filter(|j| owes_cleanup(j) || (j.status != JobStatus::Completed && j.status != JobStatus::Cancelled))
         .cloned()
         // The processing stage describes a running process, which a restart does not have.
         .map(|j| Job { stage: None, ..j })
@@ -495,6 +502,11 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     let state = app.state::<AppState>();
     // Revisions continue above anything saved, so the interface never sees one go back.
     let highest = saved.iter().map(|j| j.revision).max().unwrap_or(0);
+    // A download that is still in the queue keeps its files: Claws ended after recording them for
+    // a removal, and before the queue without it was saved.
+    state.pending_cleanup.lock().unwrap().retain(|item| {
+        !saved.iter().any(|job| job.status != JobStatus::Cancelled && PendingCleanup::of(job).same_files(item))
+    });
     {
         let mut jobs = state.jobs.lock().unwrap();
         state.job_revision.store(highest, Ordering::SeqCst);
@@ -803,6 +815,13 @@ pub fn resume(app: &AppHandle, id: &str) {
 
 /// The caller saves and pumps.
 fn requeue(app: &AppHandle, id: &str) {
+    // A new attempt forgets the work folder of the one just cancelled.
+    if let Some(job) = find_job(app, id).filter(owes_cleanup) {
+        if let Err(e) = register_cleanup(app, &PendingCleanup::of(&job)) {
+            notify(app, format!("{e} The download was not started again."));
+            return;
+        }
+    }
     let state = app.state::<AppState>();
     let running = state.running.lock().unwrap();
     // A job whose process is still winding down is settled by `finish` first.
@@ -988,7 +1007,8 @@ impl PendingCleanup {
 }
 
 /// Records a cleanup in cleanup.json before anything is deleted, so a crash midway is
-/// finished at the next start. Nothing may be deleted when this fails.
+/// finished at the next start. Nothing may be deleted when this fails. From then on, the
+/// queue no longer has to remember it.
 fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
     let state = app.state::<AppState>();
     {
@@ -996,21 +1016,37 @@ fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
         pending.retain(|p| !p.same_files(item));
         pending.push(item.clone());
     }
-    save_pending_cleanup(app)
+    save_pending_cleanup(app)?;
+    let settled = |job: &Job| owes_cleanup(job) && PendingCleanup::of(job).workspace == item.workspace;
+    if find_job(app, &item.job_id).is_some_and(|job| settled(&job)) {
+        update_job(app, &item.job_id, |job| {
+            if settled(job) {
+                job.cancel_requested = false;
+            }
+        });
+        persist_queue(app);
+    }
+    Ok(())
 }
 
 /// Deletes a job's leftovers once the state that explains the deletion and the record
 /// that finishes it after a crash are both on disk; otherwise deletes nothing. Blocking.
 fn cleanup_when_recorded(app: &AppHandle, item: PendingCleanup) {
+    if record_cleanup(app, &item) {
+        cleanup_now(app, item);
+    }
+}
+
+/// Whether both are on disk.
+fn record_cleanup(app: &AppHandle, item: &PendingCleanup) -> bool {
     if item.is_empty() {
-        return;
+        return false;
     }
-    match flush_queue(app).and_then(|()| register_cleanup(app, &item)) {
-        Ok(()) => {
-            cleanup_now(app, item);
-        }
-        Err(e) => notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted.")),
+    let recorded = flush_queue(app).and_then(|()| register_cleanup(app, item));
+    if let Err(e) = &recorded {
+        notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted."));
     }
+    recorded.is_ok()
 }
 
 fn spawn_cleanup(app: &AppHandle, item: PendingCleanup) {
@@ -1081,6 +1117,18 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let Some(job) = find_job(app, id) else { return Ok(()) };
     let leftovers = PendingCleanup::of(&job);
+    // Finished downloads keep their file; anything unfinished loses its leftovers.
+    let clean = job.status != JobStatus::Completed && !leftovers.is_empty();
+    if clean {
+        // Recorded before the job disappears: the queue entry is what finds its files.
+        register_cleanup(app, &leftovers).map_err(|e| {
+            // It stays in the queue, so its files stay too. Those of a cancelled one go anyway.
+            if job.status != JobStatus::Cancelled {
+                state.pending_cleanup.lock().unwrap().retain(|p| !p.same_files(&leftovers));
+            }
+            AppError::msg(format!("{e} The download was not removed."))
+        })?;
+    }
     let handed_off = {
         let mut running = state.running.lock().unwrap();
         match running.get_mut(id) {
@@ -1097,12 +1145,6 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
             None => false,
         }
     };
-    // Finished downloads keep their file; anything unfinished loses its leftovers.
-    let clean = !handed_off && job.status != JobStatus::Completed && !leftovers.is_empty();
-    if clean {
-        // Recorded before the job disappears: the queue entry is what finds its files.
-        register_cleanup(app, &leftovers).map_err(|e| AppError::msg(format!("{e} The download was not removed.")))?;
-    }
     let revision = {
         let mut jobs = state.jobs.lock().unwrap();
         let before = jobs.len();
@@ -1113,7 +1155,7 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
         emit_removed(app, id, revision);
     }
     persist_queue(app);
-    if clean {
+    if clean && !handed_off {
         spawn_cleanup(app, leftovers);
     }
     Ok(())
@@ -1125,7 +1167,7 @@ pub fn clear_finished(app: &AppHandle) {
         let mut jobs = state.jobs.lock().unwrap();
         let mut removed = Vec::new();
         jobs.retain(|job| {
-            if matches!(job.status, JobStatus::Completed | JobStatus::Cancelled) {
+            if matches!(job.status, JobStatus::Completed | JobStatus::Cancelled) && !owes_cleanup(job) {
                 removed.push((job.id.clone(), next_revision(&state)));
                 false
             } else {
@@ -1407,6 +1449,8 @@ struct Outcome {
     /// The work folder still holds something of value (a withheld side file, or a
     /// completion not yet recorded), so it is not cleaned up.
     keep_workspace: bool,
+    /// Something the run started may still be running, with files in the work folder.
+    still_running: bool,
     error: Option<String>,
     final_path: Option<String>,
     /// The caption files a transcript run reported; `None` until (or unless) it does.
@@ -1423,6 +1467,7 @@ impl Outcome {
             success: false,
             published: false,
             keep_workspace: false,
+            still_running: false,
             error: Some(message.into()),
             final_path: None,
             captions: None,
@@ -1498,6 +1543,7 @@ async fn run_prepared(
             success: true,
             published: false,
             keep_workspace: false,
+            still_running: false,
             error: None,
             final_path: None,
             captions: None,
@@ -1548,6 +1594,10 @@ async fn run_prepared(
                 Some(JobStatus::Paused) => entry.request(Intent::Pause),
                 Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
                 _ => {}
+            }
+            // Claws may have begun to close while the process was being created.
+            if state.shutting_down.load(Ordering::SeqCst) {
+                entry.request(Intent::Pause);
             }
             entry.intent == Intent::None
         });
@@ -1657,6 +1707,7 @@ async fn run_prepared(
         success: false,
         published: false,
         keep_workspace: false,
+        still_running: false,
         error: None,
         final_path: None,
         captions: None,
@@ -1671,7 +1722,7 @@ async fn run_prepared(
     // and is ended only once yt-dlp itself has exited. What was printed by then is still read.
     let stdout = child.stdout.take();
     let reading = async {
-        let Some(stdout) = stdout else { return };
+        let Some(stdout) = stdout else { return Ok(()) };
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
         loop {
@@ -1693,17 +1744,24 @@ async fn run_prepared(
                 }
             }
         }
+        Ok(())
     };
-    let ((), status) = tokio::join!(reading, child.wait());
+    let ended = tokio::try_join!(reading, child.wait());
     ledger_ticker.abort();
     ticker_live.store(false, Ordering::SeqCst);
     if let Some(entry) = state.running.lock().unwrap().get_mut(id) {
         entry.process = None;
     }
-    let stderr_text = stderr_task.await.unwrap_or_default();
-    match status {
-        Ok(s) if s.success() => outcome.success = true,
-        Ok(s) => {
+    let stderr_text = if ended.is_ok() {
+        stderr_task.await.unwrap_or_default()
+    } else {
+        // Something may still be running, and its output may never end.
+        stderr_task.abort();
+        String::new()
+    };
+    match ended {
+        Ok(((), s)) if s.success() => outcome.success = true,
+        Ok(((), s)) => {
             let kind = download_policy::classify(&stderr_text, processing.load(Ordering::SeqCst));
             let message = if stderr_text.trim().is_empty() {
                 format!("yt-dlp stopped with exit code {}.", s.code().unwrap_or(-1))
@@ -1716,7 +1774,10 @@ async fn run_prepared(
                 None => message,
             });
         }
-        Err(e) => outcome.error = Some(format!("yt-dlp stopped unexpectedly: {e}")),
+        Err(e) => {
+            outcome.still_running = true;
+            outcome.error = Some(format!("yt-dlp could not be stopped completely ({e}), so Claws left its files where they are. Close Claws, open it again, then press Try Again."));
+        }
     }
     let stopped = stopped.lock().unwrap().take();
     if let Some(reason) = stopped.filter(|_| !outcome.success) {
@@ -2328,7 +2389,16 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
         // `remove_workspace` retries, and a folder still in use is retried at next start.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let app = app.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_when_recorded(&app, item)).await;
+        let still_running = outcome.still_running;
+        let _ = tokio::task::spawn_blocking(move || {
+            if !still_running {
+                cleanup_when_recorded(&app, item);
+            } else if record_cleanup(&app, &item) {
+                // Nothing is deleted from under a program that may still use it.
+                notify(&app, "Claws could not stop everything a cancelled download started. Its unfinished files will be removed the next time Claws starts.");
+            }
+        })
+        .await;
     } else {
         match flush_queue_async(app).await {
             // In the Library, and retired from the queue: only the marker and disposable
@@ -2410,6 +2480,73 @@ pub(crate) mod tests {
             process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: Some(workspace.clone()),
         });
         (id, workspace.path)
+    }
+
+    /// A download that is claimed and has no worker, for `run_here`.
+    #[cfg(windows)]
+    fn claimed(t: &crate::lifecycle_tests::TestApp, link: &str) -> String {
+        t.state().settings.lock().unwrap().max_concurrent = 1;
+        if find_job(t.handle(), "blocker").is_none() {
+            let blocker = serde_json::json!({"id":"blocker","url":"https://fixture.invalid/blocker","title":"Blocker","options":{},"status":"downloading","progress":0,"createdAt":0});
+            t.state().jobs.lock().unwrap().push(serde_json::from_value(blocker).unwrap());
+        }
+        let id = t.enqueue(link);
+        update_job(t.handle(), &id, |job| job.status = JobStatus::Downloading);
+        id
+    }
+
+    /// Runs a claimed download on this thread, whose hooks then apply. Whether it ended in time.
+    #[cfg(windows)]
+    fn run_here(t: &crate::lifecycle_tests::TestApp, id: &str) -> bool {
+        let (app, id) = (t.handle().clone(), id.to_string());
+        tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(app, id)).await }).is_ok()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_whose_leftover_cannot_be_ended_fails_in_time_and_publishes_nothing() {
+        use crate::owned_process::{hooks, tests::{Sentinel, Watched}};
+        let Some(t) = crate::lifecycle_tests::TestApp::new("unending-download") else { return };
+        let mut sentinel = Sentinel::start(&crate::download_tests::fixture_tool().unwrap());
+        for scenario in ["ok-leave-child", "fail-leave-child"] {
+            let id = claimed(&t, &format!("https://fixture.invalid/{scenario}/{scenario}"));
+            let tree = std::rc::Rc::new(std::cell::OnceCell::new());
+            let kept = tree.clone();
+            hooks::at(&hooks::CREATED, move |tree| {
+                tree.set_unending(Some(hooks::Unending::Refused));
+                let _ = kept.set(tree.clone());
+            });
+            let ended = run_here(&t, &id);
+            let tree = tree.get().unwrap();
+            let leftovers = Watched::tree(tree);
+            tree.set_unending(None);
+            tree.terminate();
+            assert!(ended, "{scenario}: waited for what the tool left running");
+            assert!(!leftovers.is_empty(), "{scenario}: nothing was left, so nothing was tested");
+            let job = find_job(t.handle(), &id).unwrap();
+            assert_eq!(job.status, JobStatus::Failed, "{scenario}");
+            assert!(job.error.as_deref().is_some_and(|error| error.contains("still be running")), "{:?}", job.error);
+            let workspace = job.workspace.unwrap().path;
+            assert!(workspace.join(download_files::MARKER).is_file());
+            assert_eq!(workspace.join("ok-leave-child.mp4").is_file(), scenario == "ok-leave-child");
+            assert!(!t.out.join(format!("{scenario}.mp4")).exists(), "{scenario}: published while something still had its files");
+        }
+        sentinel.assert_untouched();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_whose_tool_is_created_as_claws_closes_never_runs_it_and_comes_back_paused() {
+        use crate::owned_process::hooks;
+        let Some(t) = crate::lifecycle_tests::TestApp::new("closing-download") else { return };
+        let id = claimed(&t, "https://fixture.invalid/ok-fast/closing");
+        let app = t.handle().clone();
+        hooks::at(&hooks::CREATED, move |_| app.state::<AppState>().shutting_down.store(true, Ordering::SeqCst));
+        assert!(run_here(&t, &id));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(t.starts().is_empty(), "yt-dlp ran while Claws was closing");
+        let job = find_job(t.handle(), &id).unwrap();
+        assert_eq!((job.status, job.error), (JobStatus::Paused, None));
     }
 
     #[test]

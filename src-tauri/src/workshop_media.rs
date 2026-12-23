@@ -316,9 +316,14 @@ async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, 
     command.arg("-i").arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
     let stdout = child.stdout.take()?;
-    let read = crate::bounded_io::read_capped(stdout, 256 * 1024);
-    let (bytes, status) = match tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(read, child.wait()) }).await {
-        Ok((Ok(bytes), Ok(status))) => (bytes, status),
+    let ran = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(
+            async { crate::bounded_io::read_capped(stdout, 256 * 1024).await.map_err(drop) },
+            async { child.wait().await.map_err(drop) },
+        )
+    });
+    let (bytes, status) = match ran.await {
+        Ok(Ok(ran)) => ran,
         _ => {
             let _ = child.kill().await;
             on_spawn(None);
@@ -618,7 +623,7 @@ async fn convert_with_limits(
     let Some(mut child) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree)))
         .map_err(|_| failure("Couldn't start FFmpeg to convert this wallpaper.", String::new()))?
     else {
-        let _ = fs::remove_file(output);
+        // It never ran, so nothing at `output` is its work.
         return Ok(Outcome::Cancelled);
     };
     let stdout = child.stdout.take().expect("piped stdout");
@@ -629,24 +634,28 @@ async fn convert_with_limits(
     let supervise = async {
         loop {
             tokio::select! {
-                status = child.wait() => return Ok(status),
+                status = child.wait() => return status.map(Some),
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {
                     if advanced.lock().unwrap().elapsed() > stall_limit || started.elapsed() > convert_limit {
                         // Stop FFmpeg here, so that its output ends and the reader can finish.
-                        let _ = child.kill().await;
-                        return Err(());
+                        return child.kill().await.map(|()| None);
                     }
                 }
             }
         }
     };
-    let (_, waited) = tokio::join!(read_progress(stdout, on_progress, &advanced), supervise);
-    let status = match waited {
-        Ok(status) => status.map_err(|_| {
-            let _ = fs::remove_file(output);
-            failure("FFmpeg couldn't convert this wallpaper's video. Save it as a ZIP instead.", String::new())
-        })?,
-        Err(()) => {
+    let reading = async {
+        read_progress(stdout, on_progress, &advanced).await;
+        Ok(())
+    };
+    let status = match tokio::try_join!(reading, supervise) {
+        Ok(((), Some(status))) => status,
+        Err(_) => {
+            // Something may still be running: its output may never end, and it may still write.
+            errors.abort();
+            return Err(failure("FFmpeg couldn't convert this wallpaper's video. Save it as a ZIP instead.", String::new()));
+        }
+        Ok(((), None)) => {
             let _ = errors.await;
             let _ = fs::remove_file(output);
             return Err(failure("The video stopped converting, so it was not saved. Try again, or save it as a ZIP.", String::new()));
@@ -960,6 +969,51 @@ mod tests {
         assert!(took < Duration::from_secs(20), "stopped by the supervisor, not by FFmpeg ending: {took:?}");
         assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_conversion_stopped_before_ffmpeg_runs_deletes_nothing() {
+        let dir = crate::download_tests::temp_dir("workshop-media-refused");
+        let output = dir.join("out.partial");
+        std::fs::write(&output, b"not FFmpeg's").unwrap();
+        let program = std::env::var_os("ComSpec").unwrap();
+        let outcome = convert(Path::new(&program), &dir.join("in.mp4"), &output, &ConvertPlan::basic(MediaFormat::Mp4), |_| false, &|| false, &|_| {}).await;
+        assert!(matches!(outcome, Ok(Outcome::Cancelled)), "{outcome:?}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"not FFmpeg's");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_conversion_and_a_probe_end_in_time_when_a_leftover_cannot_be_ended() {
+        let dir = crate::download_tests::temp_dir("workshop-media-unending");
+        let tool = dir.join("leaves-a-program.cmd");
+        std::fs::write(&tool, "@echo off\r\nstart /b ping -n 40 127.0.0.1\r\n").unwrap();
+        let output = dir.join("out.partial");
+        std::fs::write(&output, b"unfinished").unwrap();
+        let held = Mutex::new(Vec::new());
+        let unending = |tree: Option<ProcessTree>| {
+            if let Some(tree) = tree {
+                tree.set_unending(Some(owned_process::hooks::Unending::Refused));
+                held.lock().unwrap().push(tree);
+            }
+            true
+        };
+        let limit = Duration::from_secs(15);
+        let converted = tokio::time::timeout(limit, convert(&tool, &dir.join("in.mp4"), &output, &ConvertPlan::basic(MediaFormat::Mp4), unending, &|| false, &|_| {})).await;
+        let probed = tokio::time::timeout(limit, probe_file_tracked(&tool, &output, &unending)).await;
+        let trees = held.into_inner().unwrap();
+        let left = trees.iter().all(|tree| !tree.process_ids().is_empty());
+        for tree in trees {
+            tree.set_unending(None);
+            tree.terminate();
+        }
+        assert!(left, "nothing was left, so nothing was tested");
+        assert!(converted.expect("the conversion waited for the leftover").is_err());
+        assert_eq!(probed.expect("the probe waited for the leftover"), None);
+        assert_eq!(std::fs::read(&output).unwrap(), b"unfinished", "deleted while something may still write it");
+        crate::owned_process::tests::remove_folder(&dir);
     }
 
     /// Live: needs ffmpeg. A source FFmpeg cannot open fails with bounded, useful detail.

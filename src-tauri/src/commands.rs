@@ -195,7 +195,7 @@ pub async fn save_settings(app: AppHandle, window: WebviewWindow, settings: Sett
 /// can be on a slow network drive.
 pub(crate) async fn persist_settings(app: &AppHandle, mut settings: Settings) -> Result<Settings> {
     let app = app.clone();
-    let saving = SettingsSave::begin(&app);
+    let saving = SettingsSave::begin(&app)?;
     let saved = tokio::task::spawn_blocking(move || {
         let _saving = saving;
         // The interface always edits current-format settings.
@@ -232,13 +232,19 @@ pub(crate) async fn apply_current_settings(
     applied.await.ok().flatten()
 }
 
-/// A settings save that has begun; quitting waits for it (bounded).
+/// A settings save that has begun; quitting waits for it (bounded). None begins after that.
 pub(crate) struct SettingsSave(AppHandle);
 
 impl SettingsSave {
-    pub(crate) fn begin(app: &AppHandle) -> Self {
-        app.state::<AppState>().settings_saves.fetch_add(1, Ordering::SeqCst);
-        Self(app.clone())
+    pub(crate) fn begin(app: &AppHandle) -> Result<Self> {
+        let state = app.state::<AppState>();
+        state.settings_saves.fetch_add(1, Ordering::SeqCst);
+        let saving = Self(app.clone());
+        // Looked at once it counts: quitting either waits for this save or has it refused here.
+        if state.shutting_down.load(Ordering::SeqCst) {
+            return Err(AppError::msg("Claws is closing."));
+        }
+        Ok(saving)
     }
 }
 

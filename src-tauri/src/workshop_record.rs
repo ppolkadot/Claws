@@ -319,11 +319,14 @@ async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn
         let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
         let stdout = child.stdout.take()?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(crate::bounded_io::read_capped(stdout, 256 * 1024), child.wait())
+            tokio::try_join!(
+                async { crate::bounded_io::read_capped(stdout, 256 * 1024).await.map_err(drop) },
+                async { child.wait().await.map_err(drop) },
+            )
         }).await;
         on_spawn(None);
         let (bytes, status) = match result {
-            Ok((Ok(bytes), Ok(status))) if status.success() => (bytes, status),
+            Ok(Ok((bytes, status))) if status.success() => (bytes, status),
             _ => { let _ = child.kill().await; return None; }
         };
         let _ = status;
@@ -643,12 +646,13 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
     let reading = async {
         let mut recording_since: Option<Instant> = None;
         read_capture_blocks(stdout, |block| report(block, length, &mut recording_since, tracker, &last_report, &totals)).await;
+        Ok(())
     };
     let supervising = async {
         let mut last_space = Instant::now();
         loop {
             tokio::select! {
-                status = child.wait() => return Some(status),
+                status = child.wait() => return status.map(Some),
                 _ = tokio::time::sleep(POLL) => {}
             }
             let mut stop = (request.cancelled)()
@@ -663,14 +667,20 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
             }
             if stop {
                 // Stop FFmpeg here, so that its output ends and the reader below can finish.
-                let _ = child.kill().await;
-                return None;
+                return child.kill().await.map(|()| None);
             }
         }
     };
-    let (_, status) = tokio::join!(reading, supervising);
-    let Some(status) = status else {
-        let _ = errors.await;
+    let ended = tokio::try_join!(reading, supervising);
+    let detail = match &ended {
+        Ok(_) => errors.await.map(|bytes| crate::workshop_media::tail_text(&bytes)).unwrap_or_default(),
+        // Something may still be running, and its output may never end.
+        Err(_) => {
+            errors.abort();
+            String::new()
+        }
+    };
+    let Ok(((), Some(status))) = ended else {
         guard.close_now();
         if low.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Recorded::LowSpace);
@@ -678,14 +688,13 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
         if (request.cancelled)() {
             return Ok(Recorded::Cancelled);
         }
-        return Err(fail("The recording stopped making progress, so it was not saved. Try again.", ""));
+        let message = if ended.is_ok() { "The recording stopped making progress, so it was not saved. Try again." } else { "FFmpeg stopped unexpectedly while recording." };
+        return Err(fail(message, ""));
     };
-    let detail = errors.await.map(|bytes| crate::workshop_media::tail_text(&bytes)).unwrap_or_default();
     if (request.cancelled)() {
         guard.close_now();
         return Ok(Recorded::Cancelled);
     }
-    let status = status.map_err(|_| fail("FFmpeg stopped unexpectedly while recording.", detail.clone()))?;
 
     // The capture is over: close the window, then look at what came out.
     tracker.stage(Stage::Finishing, None);
@@ -1248,6 +1257,32 @@ mod tests {
         assert_eq!(has_gfxcapture_tracked(&tool, &|_| true, &|| false).await, Some(true));
         assert!(started.elapsed() < Duration::from_secs(10), "waited for the leftover: {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_checks_of_a_recording_end_in_time_when_a_leftover_cannot_be_ended() {
+        let dir = crate::download_tests::temp_dir("gfxcapture-unending");
+        let tool = dir.join("leaves-a-program.cmd");
+        std::fs::write(&tool, "@echo off\r\necho gfxcapture\r\nstart /b ping -n 40 127.0.0.1\r\n").unwrap();
+        let held = Mutex::new(Vec::new());
+        let unending = |tree: Option<ProcessTree>| {
+            if let Some(tree) = tree {
+                tree.set_unending(Some(owned_process::hooks::Unending::Refused));
+                held.lock().unwrap().push(tree);
+            }
+            true
+        };
+        let limit = Duration::from_secs(15);
+        let capture = tokio::time::timeout(limit, has_gfxcapture_tracked(&tool, &unending, &|| false)).await;
+        let frozen = tokio::time::timeout(limit, frozen_capture(&tool, &dir.join("in.mp4"), 10, &unending)).await;
+        for tree in held.into_inner().unwrap() {
+            tree.set_unending(None);
+            tree.terminate();
+        }
+        assert_eq!(capture.expect("the capture check waited for the leftover"), Some(false));
+        assert_eq!(frozen.expect("the motion check waited for the leftover"), None);
+        crate::owned_process::tests::remove_folder(&dir);
     }
 
     #[test]

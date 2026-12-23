@@ -2177,7 +2177,7 @@ fn quitting_waits_for_a_settings_save_that_has_begun() {
 
     // Wherever the save is: here it has not even reached the store.
     let t = settings_app("settings-quit-early");
-    let save = crate::commands::SettingsSave::begin(t.handle());
+    let save = crate::commands::SettingsSave::begin(t.handle()).unwrap();
     let app = t.handle().clone();
     let quit = std::thread::spawn(move || downloader::shutdown(&app));
     wait_until("the quit to begin", || t.state().shutting_down.load(std::sync::atomic::Ordering::SeqCst));
@@ -2453,4 +2453,170 @@ fn a_lookup_ends_with_its_tool_whatever_the_tool_left_holding_its_output() {
     let error = look_up("fail-leave-child").unwrap_err().to_string();
     assert!(error.contains("HTTP Error 403"), "{error}");
     sentinel.assert_untouched();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lookup_whose_leftover_cannot_be_ended_fails_in_time() {
+    use crate::owned_process::hooks;
+    let Some(t) = TestApp::new("unending-lookup") else { return };
+    let mut sentinel = Sentinel::start(&fixture_tool().unwrap());
+    let ytdlp = t.dir.join("bin").join("yt-dlp").join("yt-dlp.exe");
+    let args = ["-P", &t.out.join("work").join("job").to_string_lossy(), "--scenario", "leave-child"].map(str::to_string);
+    let tree = std::rc::Rc::new(std::cell::OnceCell::new());
+    let kept = tree.clone();
+    hooks::at(&hooks::CREATED, move |tree| {
+        tree.set_unending(Some(hooks::Unending::Refused));
+        let _ = kept.set(tree.clone());
+    });
+    let limited = async { tokio::time::timeout(WITHOUT_THE_LEFTOVER, crate::probe::run_lookup(t.handle(), &ytdlp, &args)).await };
+    let answer = tauri::async_runtime::block_on(limited);
+    let tree = tree.get().unwrap();
+    let leftovers = Watched::tree(tree);
+    tree.set_unending(None);
+    tree.terminate();
+    let error = answer.expect("the lookup waited for what the tool left running").unwrap_err().to_string();
+    assert!(error.contains("still be running"), "{error}");
+    assert!(!leftovers.is_empty(), "nothing was left, so nothing was tested");
+    assert!(t.state().probes.lock().unwrap().is_empty());
+    sentinel.assert_untouched();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_lookup_does_not_run_its_tool_once_claws_is_closing() {
+    use crate::owned_process::hooks;
+    let Some(t) = TestApp::new("closing-lookup") else { return };
+    let args = ["-P", &t.out.join("work").join("job").to_string_lossy(), "--scenario", "ok-fast"].map(str::to_string);
+    let look_up = |ytdlp: &Path| tauri::async_runtime::block_on(crate::probe::run_lookup(t.handle(), ytdlp, &args));
+    let closing = &t.state().shutting_down;
+
+    // Claws begins to close while the tool is being created.
+    let app = t.handle().clone();
+    hooks::at(&hooks::CREATED, move |_| app.state::<AppState>().shutting_down.store(true, std::sync::atomic::Ordering::SeqCst));
+    let answer = look_up(&t.dir.join("bin").join("yt-dlp").join("yt-dlp.exe"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(t.starts().is_empty(), "the lookup ran while Claws was closing");
+    assert_eq!(answer.unwrap_err().to_string(), "Claws is closing.");
+
+    // It is closing already: nothing is even created, so it does not matter that this is no program.
+    assert!(closing.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(look_up(&t.dir.join("no-such-program.exe")).unwrap_err().to_string(), "Claws is closing.");
+    assert!(t.state().probes.lock().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cancelled_download_that_cannot_be_ended_keeps_its_files_until_the_next_start() {
+    use crate::owned_process::hooks::Unending;
+    let Some(t) = TestApp::new("unending-cancel") else { return };
+    let mut sentinel = Sentinel::start(&fixture_tool().unwrap());
+    let id = t.enqueue("https://fixture.invalid/hold-tree/unending");
+    let tree = || t.state().running.lock().unwrap().get(&id).and_then(|run| run.process.clone());
+    let processes = processes_of(&t, tree);
+    let tree = tree().unwrap();
+    let workspace = t.job(&id).unwrap().workspace.unwrap().path;
+    tree.set_unending(Some(Unending::Refused));
+    downloader::cancel(t.handle(), &id);
+    t.wait_job(&id, |job| job.status == JobStatus::Cancelled, "the cancel");
+    wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+    assert!(processes.iter().any(Watched::running), "everything had ended, so nothing was tested");
+    assert!(workspace.join(crate::download_files::MARKER).is_file(), "deleted while something still had its files");
+    assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains(&id));
+    sentinel.assert_untouched();
+
+    tree.set_unending(None);
+    tree.terminate();
+    assert!(processes.iter().all(|process| process.ends_within(Duration::from_secs(15))));
+    let _t = t.restart();
+    wait_until("the recorded deletion", || !workspace.exists());
+}
+
+#[test]
+fn a_settings_save_first_reached_after_claws_has_closed_is_refused() {
+    let t = settings_app("settings-closed");
+    // Sent before, and not begun: quitting sees no save to wait for.
+    let save = crate::commands::persist_settings(t.handle(), with_theme(&t, "dark"));
+    downloader::shutdown(t.handle());
+    let saved = tauri::async_runtime::block_on(save);
+    assert_eq!(saved.map(|settings| settings.theme).map_err(|error| error.to_string()), Err("Claws is closing.".into()));
+    assert_eq!(t.state().settings.lock().unwrap().theme, "system");
+    assert!(!t.dir.join("settings.json").exists());
+    assert_eq!(t.state().settings_saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Claws ends between the save that takes a cancelled download out of the queue and the save of
+/// the cleanup list. Here the list cannot be saved at all.
+#[test]
+fn the_work_folder_of_a_cancelled_download_is_never_forgotten() {
+    for way in ["paused", "running", "cleared", "retried", "quit"] {
+        let Some(t) = TestApp::new(&format!("owner-{way}")) else { return };
+        let (id, workspace) = if way == "quit" {
+            downloader::tests::unsettled_cancel(&t, way)
+        } else {
+            let id = t.enqueue(&format!("https://fixture.invalid/hang/{way}"));
+            let workspace = t.wait_job(&id, running, "the download to run").workspace.unwrap().path;
+            if way != "running" {
+                downloader::pause(t.handle(), &id);
+                t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause");
+                wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+            }
+            (id, workspace)
+        };
+        t.block("cleanup.json");
+        if way != "quit" {
+            downloader::cancel(t.handle(), &id);
+            t.wait_job(&id, |job| job.status == JobStatus::Cancelled, "the cancel");
+        }
+        match way {
+            "cleared" => downloader::clear_finished(t.handle()),
+            "retried" => downloader::resume(t.handle(), &id),
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        let t = t.restart_after(|dir| {
+            assert!(workspace.join(crate::download_files::MARKER).is_file(), "{way}: deleted without a record");
+            std::fs::remove_dir_all(dir.join("cleanup.json")).unwrap();
+        });
+        wait_until(&format!("the deletion ({way})"), || !workspace.exists());
+        assert!(t.job(&id).is_none_or(|job| job.status == JobStatus::Cancelled), "{way}");
+        // It is settled now: nothing brings it back again.
+        wait_until("the queue to let go of it", || !t.saved_queue().iter().any(|job| job.id == id));
+    }
+}
+
+#[test]
+fn removing_a_running_download_records_its_work_folder_before_it_leaves_the_queue() {
+    let Some(t) = TestApp::new("owner-removed") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/removed");
+    let workspace = t.wait_job(&id, running, "the download to run").workspace.unwrap().path;
+    // What cannot be recorded is not removed, and goes on as if nobody had asked.
+    t.block("cleanup.json");
+    let error = downloader::remove(t.handle(), &id).unwrap_err().to_string();
+    assert!(error.contains("was not removed"), "{error}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(running(&t.job(&id).unwrap()) && part_file(&workspace) == b"partial");
+    assert!(t.state().pending_cleanup.lock().unwrap().is_empty(), "a later save would record it");
+    t.unblock("cleanup.json");
+
+    downloader::remove(t.handle(), &id).unwrap();
+    // Its worker is still ending the tool; Claws could end now.
+    let recorded = std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap_or_default();
+    assert!(recorded.contains(&id), "{recorded:?}");
+    wait_until("the work folder to go", || !workspace.exists());
+    wait_until("the record to go", || t.state().pending_cleanup.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_download_still_in_the_queue_keeps_its_files_whatever_the_cleanup_list_says() {
+    let Some(t) = TestApp::new("owner-queue") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/stays");
+    t.wait_job(&id, running, "the download to run");
+    downloader::pause(t.handle(), &id);
+    let workspace = t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause").workspace.unwrap();
+    // Claws ended after recording the files of a removal and before the queue was saved.
+    let recorded = [downloader::PendingCleanup { job_id: id.clone(), workspace: Some(workspace.clone()), legacy: Vec::new() }];
+    let t = t.restart_after(|dir| std::fs::write(dir.join("cleanup.json"), serde_json::to_vec(&recorded).unwrap()).unwrap());
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+    assert_eq!(part_file(&workspace.path), b"partial");
 }
