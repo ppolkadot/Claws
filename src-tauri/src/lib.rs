@@ -32,6 +32,8 @@ mod spotify_match;
 mod steam;
 mod state;
 mod store;
+#[cfg(test)]
+mod test_points;
 mod tools;
 mod transcript;
 mod transfer_progress;

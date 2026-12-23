@@ -348,6 +348,18 @@ impl Running {
             self.intent = intent;
         }
     }
+
+    /// Whether the download still is to run. A pause or cancel can come before there is an entry
+    /// for it to ask, and is then in the job's status.
+    fn may_start(&mut self, status: Option<JobStatus>) -> bool {
+        match status {
+            Some(JobStatus::Paused) => self.request(Intent::Pause),
+            Some(JobStatus::Cancelled) | None => self.request(Intent::Cancel),
+            _ => {}
+        }
+        // `Failed`: a cancel stopped it and kept its files.
+        self.intent == Intent::None && status != Some(JobStatus::Failed)
+    }
 }
 
 fn emit_job(app: &AppHandle, job: &Job) {
@@ -835,6 +847,7 @@ fn requeue(app: &AppHandle, id: &str) {
         update_job(app, id, |j| match j.status {
             JobStatus::Paused | JobStatus::Failed => {
                 j.status = JobStatus::Queued;
+                j.cancel_requested = false;
                 j.error = None;
             }
             JobStatus::Cancelled => {
@@ -921,48 +934,88 @@ fn start_new_attempt(job: &mut Job) {
     job.eta = None;
 }
 
-pub fn cancel(app: &AppHandle, id: &str) {
-    // A stale Cancel click can arrive after publication but before Library persistence.
-    // Do not delete that transaction's recovery record, even when the job is Failed.
-    let committed = find_job(app, id)
-        .and_then(|j| j.workspace.and_then(|w| download_files::verify(&w, id).ok()))
-        .is_some_and(|m| m.state == Publication::Published);
-    if committed {
-        update_job(app, id, |j| j.cancel_requested = false);
-        persist_queue(app);
-        return;
+/// What the marker says about a cancelled download's files, and so what a cancel may do.
+#[derive(Clone, Copy, PartialEq)]
+enum CancelledFiles {
+    /// All of them are still in the work folder (or it is gone): they can be deleted.
+    Unfinished,
+    /// All of them are in the output folder. Only the Library entry can be missing, and the
+    /// marker is what completes it.
+    Published,
+    /// Some may be in the output folder, and only the marker knows which; or it cannot be read
+    /// just now. Nothing may be deleted.
+    Unsure,
+}
+
+impl CancelledFiles {
+    /// Reads the marker. True for as long as no worker has the download.
+    fn of(workspace: Option<&WorkspaceRef>, id: &str) -> Self {
+        let Some(workspace) = workspace else { return Self::Unfinished };
+        match download_files::verify(workspace, id) {
+            Ok(manifest) if nothing_moved(&manifest) => Self::Unfinished,
+            Ok(manifest) if manifest.state == Publication::Published => Self::Published,
+            Err(_) if work_folder_is_gone(workspace) => Self::Unfinished,
+            _ => Self::Unsure,
+        }
     }
+}
+
+/// The error of a download that a cancel left alone, because its files were `Unsure`.
+const NOT_CANCELLED: &str = "This download was not cancelled: some of its files may already be in the output folder, so Claws did not delete anything. Press Try Again to finish it, or remove it from the list.";
+
+fn keep_uncancelled(job: &mut Job) {
+    job.status = JobStatus::Failed;
+    job.error = Some(NOT_CANCELLED.into());
+    job.cancel_requested = false;
+    job.speed = None;
+    job.eta = None;
+}
+
+pub fn cancel(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
-    let leftovers = {
+    let leftovers = loop {
+        // The marker is read without holding a lock. Meanwhile a worker can publish the download
+        // and end, so what was read only counts for the very job it was read for.
+        let (had_worker, job) = {
+            let running = state.running.lock().unwrap();
+            (running.contains_key(id), find_job(app, id))
+        };
+        let Some(job) = job else { return };
+        let files = CancelledFiles::of(job.workspace.as_ref(), id);
+        #[cfg(test)]
+        let _ = crate::test_points::reached("cancel: marker read", id);
         let mut running = state.running.lock().unwrap();
         if let Some(entry) = running.get_mut(id) {
-            entry.request(Intent::Cancel);
-            if let Some(process) = &entry.process {
-                process.terminate();
-            }
-            update_job(app, id, |j| j.cancel_requested = true);
-            None
-        } else {
-            let mut files = None;
-            update_job(app, id, |j| {
-                if matches!(
-                    j.status,
-                    JobStatus::Queued
-                        | JobStatus::Paused
-                        | JobStatus::Failed
-                        | JobStatus::Downloading
-                        | JobStatus::Processing
-                ) {
-                    j.status = JobStatus::Cancelled;
-                    j.speed = None;
-                    j.eta = None;
-                    j.cancel_requested = true;
-                    files = Some(PendingCleanup::of(j));
-                    j.partial_files.clear();
+            // `finish` settles it, and looks at the marker again once the worker is done with it.
+            if files == CancelledFiles::Published {
+                update_job(app, id, |j| j.cancel_requested = false);
+            } else {
+                entry.request(Intent::Cancel);
+                if let Some(process) = &entry.process {
+                    process.terminate();
                 }
-            });
-            files
+                update_job(app, id, |j| j.cancel_requested = true);
+            }
+            break None;
         }
+        if had_worker || find_job(app, id).is_none_or(|now| now.revision != job.revision) {
+            continue;
+        }
+        let mut leftovers = None;
+        update_job(app, id, |j| match (j.status, files) {
+            (_, CancelledFiles::Published) => j.cancel_requested = false,
+            (JobStatus::Completed | JobStatus::Cancelled, _) => {}
+            (_, CancelledFiles::Unsure) => keep_uncancelled(j),
+            (_, CancelledFiles::Unfinished) => {
+                j.status = JobStatus::Cancelled;
+                j.speed = None;
+                j.eta = None;
+                j.cancel_requested = true;
+                leftovers = Some(PendingCleanup::of(j));
+                j.partial_files.clear();
+            }
+        });
+        break leftovers;
     };
     // Saved before anything is deleted, so a crash mid-cleanup still ends cancelled.
     persist_queue(app);
@@ -1551,12 +1604,7 @@ async fn run_prepared(
             cleanup: Vec::new(),
             workspace: None,
         });
-        match job_status(app, id) {
-            Some(JobStatus::Paused) => entry.request(Intent::Pause),
-            Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
-            _ => {}
-        }
-        if entry.intent != Intent::None {
+        if !entry.may_start(job_status(app, id)) {
             return Outcome::failed("");
         }
         return Outcome {
@@ -1609,17 +1657,11 @@ async fn run_prepared(
                 workspace: None,
             });
             entry.process = Some(tree);
-            // A pause or cancel may have landed (as a status) before the entry existed.
-            match job_status(app, id) {
-                Some(JobStatus::Paused) => entry.request(Intent::Pause),
-                Some(JobStatus::Cancelled) | None => entry.request(Intent::Cancel),
-                _ => {}
-            }
             // Claws may have begun to close while the process was being created.
             if state.shutting_down.load(Ordering::SeqCst) {
                 entry.request(Intent::Pause);
             }
-            entry.intent == Intent::None
+            entry.may_start(job_status(app, id))
         });
         if let Ok(Some(child)) = started {
             child
@@ -2363,35 +2405,35 @@ async fn record_in_library(app: &AppHandle, id: &str, outcome: &Outcome) -> std:
         .map_err(|e| format!("The download was saved as “{path}”, but Claws could not add it to your Library ({e}). Press Try Again to finish; nothing is downloaded again."))
 }
 
-async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
-    let state = app.state::<AppState>();
-    // Library first, then the queue, then the work folder: a crash between any two leaves
-    // a record that completes the job at the next start.
-    if outcome.success {
-        if let Err(message) = record_in_library(app, id, &outcome).await {
-            outcome.success = false;
-            outcome.keep_workspace = true;
-            outcome.error = Some(message);
-        }
+/// What became of a download whose worker is done.
+struct Settled {
+    /// What a cancel leaves to delete.
+    cancelled: Option<PendingCleanup>,
+    completed: Option<Job>,
+    job: Option<Job>,
+}
+
+/// Settles the job. The caller holds `running` and has just taken the entry out, so a cancel is
+/// either in the entry or finds the settled job. A cancel is sticky (nothing downgrades it), so
+/// the files it leaves are collected right here.
+fn settle(app: &AppHandle, id: &str, entry: Option<Running>, outcome: &Outcome, files: Option<CancelledFiles>) -> Settled {
+    // Clear even a cancel that arrived during the asynchronous Library save.
+    if outcome.published {
+        update_job(app, id, |j| j.cancel_requested = false);
     }
-    let mut completed = None;
-    // Remove the entry and settle the job in one critical section. A cancel is sticky
-    // (nothing downgrades it), so the files it leaves are collected right there.
-    let (cancelled, notice) = {
-        let mut running = state.running.lock().unwrap();
-        let entry = running.remove(id);
-        // Clear even a cancel that arrived during the asynchronous Library save.
-        // Holding running makes this reset and final settlement atomic with Cancel.
-        if outcome.published {
-            update_job(app, id, |j| j.cancel_requested = false);
-        }
-        let intent = match entry.as_ref().map(|r| r.intent) {
-            Some(_) if outcome.published => Intent::None,
-            Some(intent) => intent,
-            None => Intent::None,
-        };
-        let cancelled = if intent == Intent::Cancel && !outcome.success {
-            let job = find_job(app, id);
+    let intent = match entry.as_ref().map(|r| r.intent) {
+        Some(intent) if !outcome.published => intent,
+        _ => Intent::None,
+    };
+    let (mut cancelled, mut completed) = (None, None);
+    if intent != Intent::Cancel || outcome.success {
+        completed = settle_status(app, id, intent, outcome);
+    } else {
+        let job = find_job(app, id);
+        // One removed from the list has nothing left that could finish it: its work folder goes.
+        if job.is_some() && files != Some(CancelledFiles::Unfinished) {
+            update_job(app, id, keep_uncancelled);
+        } else {
             let mut item = match &job {
                 Some(job) => PendingCleanup::of(job),
                 None => PendingCleanup { job_id: id.to_string(), workspace: None, legacy: Vec::new() },
@@ -2403,13 +2445,40 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
             item.workspace = item.workspace.or_else(|| outcome.workspace.clone());
             item.legacy.sort();
             item.legacy.dedup();
-            settle_status(app, id, intent, &outcome);
-            Some(item)
-        } else {
-            completed = settle_status(app, id, intent, &outcome);
-            None
-        };
-        (cancelled, find_job(app, id))
+            settle_status(app, id, intent, outcome);
+            cancelled = Some(item);
+        }
+    }
+    Settled { cancelled, completed, job: find_job(app, id) }
+}
+
+async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
+    let state = app.state::<AppState>();
+    // Library first, then the queue, then the work folder: a crash between any two leaves
+    // a record that completes the job at the next start.
+    if outcome.success {
+        if let Err(message) = record_in_library(app, id, &outcome).await {
+            outcome.success = false;
+            outcome.keep_workspace = true;
+            outcome.error = Some(message);
+        }
+    }
+    // A cancel may only take files that are all still in the work folder, also when a publication
+    // failed halfway. The worker is done with the marker, so what it says now is final. It is read
+    // without holding a lock, once there is a cancel.
+    let mut files = None;
+    let Settled { cancelled, completed, job: notice } = loop {
+        {
+            let mut running = state.running.lock().unwrap();
+            let cancel = !outcome.success && !outcome.published && running.get(id).is_some_and(|r| r.intent == Intent::Cancel);
+            if !cancel || files.is_some() {
+                break settle(app, id, running.remove(id), &outcome, files);
+            }
+        }
+        let workspace = find_job(app, id).and_then(|j| j.workspace).or_else(|| outcome.workspace.clone());
+        let id = id.to_string();
+        let read = tokio::task::spawn_blocking(move || CancelledFiles::of(workspace.as_ref(), &id)).await;
+        files = Some(read.unwrap_or(CancelledFiles::Unsure));
     };
     // Window and OS notification work must never run while holding queue locks.
     if let Some(job) = notice {

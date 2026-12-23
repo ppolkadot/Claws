@@ -2664,3 +2664,149 @@ fn a_download_still_in_the_queue_keeps_its_files_whatever_the_cleanup_list_says(
     assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
     assert_eq!(part_file(&workspace.path), b"partial");
 }
+
+fn marker_of(workspace: &Path) -> crate::download_files::Publication {
+    crate::download_files::read_manifest(workspace).expect("the record of the publication is kept").state
+}
+
+fn is_running(t: &TestApp, id: &str) -> bool {
+    t.state().running.lock().unwrap().contains_key(id)
+}
+
+/// Finishes what a cancel left alone: without another download, and into the Library once.
+fn finish_kept(t: &TestApp, id: &str, name: &str) {
+    downloader::resume(t.handle(), id);
+    let job = t.wait_job(id, |j| j.status == JobStatus::Completed, "the completion");
+    assert_eq!((job.attempt, t.starts().len()), (0, 1), "the download ran again");
+    assert_eq!(std::fs::read(t.out.join(format!("{name}.mp4"))).unwrap(), b"merged");
+    assert_eq!(library_entries(t, id), 1);
+}
+
+/// Cancel looked at the marker while the files were being moved, and acts only after the download
+/// was published, could not be added to the Library and was left for Try Again.
+#[test]
+fn a_cancel_that_comes_too_late_leaves_a_published_download_its_recovery() {
+    for then in ["restart", "try again"] {
+        let Some(t) = TestApp::new("cancel-late") else { return };
+        t.block("history.json");
+        let id = t.enqueue("https://fixture.invalid/merge-hold/late");
+        let workspace = t.wait_job(&id, |j| j.status == JobStatus::Processing, "the merge").workspace.unwrap().path;
+        let (arrived, publishing) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        crate::test_points::at("publishing", &id, move || {
+            arrived.send(()).unwrap();
+            let _ = going.recv_timeout(Duration::from_secs(20));
+            Ok(())
+        });
+        release_merges(&t);
+        publishing.recv_timeout(Duration::from_secs(20)).expect("the publication begins");
+        assert_eq!(marker_of(&workspace), crate::download_files::Publication::Publishing);
+        let (app, job) = (t.handle().clone(), id.clone());
+        crate::test_points::at("cancel: marker read", &id, move || {
+            go.send(()).unwrap();
+            let state = app.state::<AppState>();
+            wait_until("the worker to settle", || !state.running.lock().unwrap().contains_key(&job) && state.workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+            Ok(())
+        });
+        downloader::cancel(t.handle(), &id);
+        t.unblock("history.json");
+        if then == "try again" {
+            finish_kept(&t, &id, "late");
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(1000)); // a deletion would have run by now
+        assert_eq!(marker_of(&workspace), crate::download_files::Publication::Published);
+        let job = t.job(&id).unwrap();
+        assert!(job.status == JobStatus::Failed && !job.cancel_requested, "{:?}", job.status);
+        assert!(job.error.unwrap_or_default().contains("could not add it to your Library"));
+        let t = t.restart();
+        assert_eq!(t.job(&id).unwrap().status, JobStatus::Completed);
+        assert_eq!((library_entries(&t, &id), t.starts().len()), (1, 1));
+    }
+}
+
+/// The other order: Cancel is first, and then the publication fails halfway.
+#[test]
+fn a_cancel_does_not_take_a_download_whose_publication_fails_halfway() {
+    for point in ["publishing", "moved"] {
+        let Some(t) = TestApp::new("cancel-halfway") else { return };
+        let id = t.enqueue("https://fixture.invalid/merge-hold/half");
+        let workspace = t.wait_job(&id, |j| j.status == JobStatus::Processing, "the merge").workspace.unwrap().path;
+        let (app, job) = (t.handle().clone(), id.clone());
+        crate::test_points::at(point, &id, move || {
+            downloader::cancel(&app, &job);
+            Err(std::io::Error::other("the drive is full"))
+        });
+        release_merges(&t);
+        wait_until("the worker to settle", || !is_running(&t, &id) && t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+        assert_eq!(t.out.join("half.mp4").exists(), point == "moved");
+        assert_eq!(marker_of(&workspace), crate::download_files::Publication::Publishing, "{point}");
+        let job = t.job(&id).unwrap();
+        assert!(job.status == JobStatus::Failed && !job.cancel_requested, "{point}: {:?}", job.status);
+        assert!(job.error.as_ref().is_some_and(|e| e.contains("did not delete")), "{point}: {:?}", job.error);
+        assert!(!std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap_or_default().contains(&id), "{point}: a later start would delete it");
+        finish_kept(&t, &id, "half");
+        wait_until("the finished work folder to go", || !workspace.exists());
+    }
+}
+
+/// Success still wins over a cancel that came while the files were being moved.
+#[test]
+fn a_publication_that_succeeds_wins_over_a_cancel_that_came_during_it() {
+    let Some(t) = TestApp::new("cancel-success") else { return };
+    let id = t.enqueue("https://fixture.invalid/merge-hold/won");
+    t.wait_job(&id, |j| j.status == JobStatus::Processing, "the merge");
+    let (app, job) = (t.handle().clone(), id.clone());
+    crate::test_points::at("moved", &id, move || {
+        downloader::cancel(&app, &job);
+        Ok(())
+    });
+    release_merges(&t);
+    let job = t.wait_job(&id, |j| matches!(j.status, JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled), "the end");
+    assert!(job.status == JobStatus::Completed && !job.cancel_requested);
+    assert_eq!(library_entries(&t, &id), 1);
+}
+
+/// A download no worker has: its marker decides whether a cancel may take the files.
+#[cfg(windows)]
+#[test]
+fn a_cancel_only_deletes_files_whose_marker_proves_that_none_was_moved() {
+    use crate::download_files::{verify, write_manifest, MoveState, Publication};
+    use std::os::windows::fs::OpenOptionsExt;
+    let settled = |t: &TestApp| wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+    for state in [Publication::Active, Publication::Ready] {
+        let Some(t) = TestApp::new("cancel-unmoved") else { return };
+        let id = t.enqueue("https://fixture.invalid/hang/unmoved");
+        t.wait_job(&id, running, "the download to run");
+        downloader::pause(t.handle(), &id);
+        let workspace = t.wait_job(&id, |j| j.status == JobStatus::Paused, "the pause").workspace.unwrap();
+        settled(&t);
+        let mut manifest = verify(&workspace, &id).unwrap();
+        manifest.state = state;
+        write_manifest(&manifest).unwrap();
+        downloader::cancel(t.handle(), &id);
+        assert_eq!(t.job(&id).unwrap().status, JobStatus::Cancelled);
+        wait_until("the work folder to go", || !workspace.path.exists());
+    }
+    for (name, unreadable) in [("moving", false), ("locked", true)] {
+        let Some(t) = TestApp::new("cancel-unknown") else { return };
+        let (id, workspace) = published_but_not_recorded(&t, name);
+        settled(&t);
+        t.unblock("history.json");
+        let workspace = crate::download_files::WorkspaceRef { schema_version: 1, path: workspace, attempt: 0 };
+        let mut manifest = verify(&workspace, &id).unwrap();
+        manifest.state = Publication::Publishing;
+        manifest.moves.iter_mut().for_each(|m| m.state = MoveState::Moving);
+        write_manifest(&manifest).unwrap();
+        t.state().jobs.lock().unwrap().iter_mut().find(|j| j.id == id).unwrap().status = JobStatus::Paused;
+        let marker = workspace.path.join(crate::download_files::MARKER);
+        let held = unreadable.then(|| std::fs::OpenOptions::new().read(true).share_mode(0).open(&marker).unwrap());
+        downloader::cancel(t.handle(), &id);
+        drop(held);
+        std::thread::sleep(Duration::from_millis(1000)); // a deletion would have run by now
+        assert_eq!(marker_of(&workspace.path), Publication::Publishing, "{name}");
+        let job = t.job(&id).unwrap();
+        assert!(job.status == JobStatus::Failed && !job.cancel_requested, "{name}: {:?}", job.status);
+        finish_kept(&t, &id, name);
+    }
+}

@@ -834,6 +834,8 @@ pub fn publish(manifest: &mut Manifest, reserve: &mut dyn FnMut(&Path) -> bool) 
         manifest.state = Publication::Publishing;
         write_manifest(manifest)?;
     }
+    #[cfg(test)]
+    crate::test_points::reached("publishing", &manifest.job_id)?;
     let mut skipped = Vec::new();
     let mut kept = Vec::new();
     for (index, relative) in manifest.outputs.clone().iter().enumerate() {
@@ -895,6 +897,8 @@ pub fn publish(manifest: &mut Manifest, reserve: &mut dyn FnMut(&Path) -> bool) 
         };
         match result {
             Ok(()) => {
+                #[cfg(test)]
+                crate::test_points::reached("moved", &manifest.job_id)?;
                 manifest.set_state(relative, MoveState::Done);
                 write_manifest(manifest)?;
             }
