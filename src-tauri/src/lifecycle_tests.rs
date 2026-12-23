@@ -381,6 +381,11 @@ impl TestApp {
     /// A fresh app with the fixture tool installed as its yt-dlp, or `None` (skip) when the
     /// tool has not been built.
     pub fn new(tag: &str) -> Option<Self> {
+        let (dir, out) = Self::folders(tag)?;
+        Some(Self::with_data(dir, out, Vec::new()))
+    }
+
+    fn folders(tag: &str) -> Option<(PathBuf, PathBuf)> {
         let Some(tool) = fixture_tool() else {
             eprintln!("skipped: build claws-fixture-tool with --features test-tools");
             return None;
@@ -390,7 +395,7 @@ impl TestApp {
         let bin = dir.join("bin").join("yt-dlp");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::copy(&tool, bin.join("yt-dlp.exe")).unwrap();
-        Some(Self::with_data(dir, out, Vec::new()))
+        Some((dir, out))
     }
 
     pub fn with_data(dir: PathBuf, out: PathBuf, queue: Vec<Job>) -> Self {
@@ -2868,12 +2873,16 @@ fn the_cleanup_at_start_does_not_carry_out_a_removal_that_could_not_be_recorded(
     });
     let start = downloader::restore_queue(t.handle(), t.saved_queue());
     t.block("cleanup.json");
-    crate::test_points::at("cleanup not saved yet", &id, move || {
+    // The start goes on while the removal is being saved, and has its list once it deletes. It
+    // cannot save that before the removal has failed.
+    let deleted = old.path.clone();
+    crate::test_points::at("cleanup being saved", &id, move || {
         go.send(()).unwrap();
-        start.join().unwrap();
+        wait_until("the start to clean up", || !deleted.exists());
         Ok(())
     });
     let error = downloader::remove(t.handle(), &id).unwrap_err().to_string();
+    start.join().unwrap();
     assert!(error.contains("was not removed"), "{error}");
     assert!(!old.path.exists(), "what was recorded before the start is still deleted");
     assert_eq!(part_file(&retained.path), b"partial", "deleted although the removal failed");
@@ -3039,4 +3048,133 @@ fn the_partial_files_of_a_download_from_an_older_version_are_never_forgotten() {
         assert_eq!(std::fs::read(&own).unwrap(), b"the user's own");
         wait_until("the queue to let go of it", || !t.saved_queue().iter().any(|job| job.id == id));
     }
+}
+
+fn worker_count(t: &TestApp) -> usize {
+    t.state().workers.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+const ARRIVES: Duration = Duration::from_secs(20);
+
+/// The worker of a cancelled download settles it only after quitting stopped waiting for it, while
+/// the queue is still being saved.
+#[test]
+fn a_cancel_settled_after_quitting_stopped_waiting_is_still_remembered() {
+    let Some(t) = TestApp::new("late-settle") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/late");
+    let workspace = t.wait_job(&id, running, "the download to run").workspace.unwrap().path;
+    let (arrived, there) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("settling", &id, move || {
+        arrived.send(()).unwrap();
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    downloader::cancel(t.handle(), &id);
+    there.recv_timeout(ARRIVES).unwrap();
+    // The queue as it is on the disk when the record is not: Claws could end right there.
+    let (tell, saved) = std::sync::mpsc::channel();
+    let queue = t.dir.join("queue.json");
+    crate::test_points::at("cleanup not saved yet", &id, move || {
+        let text = std::fs::read_to_string(queue).unwrap();
+        tell.send(serde_json::from_str::<crate::queue_writer::QueueSnapshot>(&text).unwrap().jobs).unwrap();
+        Err(std::io::Error::other("Claws ended"))
+    });
+    let (keep, kept) = std::sync::mpsc::channel();
+    crate::test_points::at("quitting: queue settled", &t.dir.to_string_lossy(), move || {
+        go.send(()).unwrap();
+        keep.send(saved.recv_timeout(Duration::from_secs(10)).ok()).unwrap();
+        Ok(())
+    });
+    downloader::shutdown_with(t.handle(), Quit { settle: Duration::from_millis(100), ..downloader::QUIT });
+    let saved = kept.recv_timeout(ARRIVES).unwrap().expect("the late worker saved the queue");
+    let job = saved.iter().find(|job| job.id == id);
+    assert!(job.is_some_and(|job| job.status == JobStatus::Cancelled && job.cancel_requested), "nothing remembers {}: {job:?}", workspace.display());
+}
+
+/// Its queue save takes longer than a cancel waits for it, and succeeds after that.
+#[test]
+fn a_cancel_whose_save_took_too_long_is_remembered_by_the_queue() {
+    let Some((dir, out)) = TestApp::folders("cancel-slow-save") else { return };
+    // Its own queue writer, and not the lock that all tests save under.
+    let disk = Arc::new(Mutex::new(()));
+    let queue_disk = disk.clone();
+    let t = TestApp::with_writer(dir, out, Vec::new(), move |app| {
+        let app = app.clone();
+        let save = move || {
+            let _free = queue_disk.lock().unwrap();
+            let state = app.state::<AppState>();
+            let mut revision = 0;
+            let saved = crate::store::save_snapshot(&state.queue_path(), || {
+                let queue = downloader::queue_snapshot(&state);
+                revision = queue.revision;
+                queue
+            });
+            saved.map(|()| revision).map_err(|e| e.to_string())
+        };
+        crate::queue_writer::QueueWriter::start(Box::new(save), Box::new(|_| {}))
+    });
+    let id = t.enqueue("https://fixture.invalid/hang/slow");
+    let old = t.wait_job(&id, running, "the download to run").workspace.unwrap().path;
+    let slow = disk.lock().unwrap();
+    downloader::cancel(t.handle(), &id);
+    wait_until("the worker to give up on the save", || worker_count(&t) == 0);
+    assert_eq!(part_file(&old), b"partial", "deleted without a record");
+    drop(slow);
+    wait_until("the late save", || t.saved_queue().iter().any(|job| job.id == id && job.status == JobStatus::Cancelled && job.cancel_requested));
+    downloader::resume(t.handle(), &id);
+    let job = t.wait_job(&id, |job| running(job) && job.attempt == 1, "the retry");
+    assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains(old.file_name().unwrap().to_str().unwrap()));
+    let t = t.restart();
+    wait_until("the old folder to go", || !old.exists());
+    assert_eq!(part_file(&job.workspace.unwrap().path), b"partial");
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+}
+
+/// A legacy download that was cancelled, and then tried again: it has no work folder yet, and no
+/// longer names its partial files.
+#[test]
+fn recorded_partial_files_go_unless_the_queue_still_names_them() {
+    for named in [false, true] {
+        let Some(t) = TestApp::new("legacy-recorded") else { return };
+        std::fs::create_dir_all(&t.out).unwrap();
+        let (part, own) = (t.out.join("old.mp4.part"), t.out.join("old.mp4").to_string_lossy().into_owned());
+        std::fs::write(&part, b"partial").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let files: &[String] = if named { std::slice::from_ref(&own) } else { &[] };
+        let job = serde_json::json!({"id": id, "url": "https://fixture.invalid/hang/old", "title": "Old", "options": {}, "status": "paused", "progress": 0, "createdAt": 1, "partialFiles": files});
+        t.state().jobs.lock().unwrap().push(serde_json::from_value(job).unwrap());
+        let recorded = [downloader::PendingCleanup { job_id: id.clone(), workspace: None, legacy: vec![own] }];
+        let t = t.restart_after(|dir| std::fs::write(dir.join("cleanup.json"), serde_json::to_vec(&recorded).unwrap()).unwrap());
+        if named {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(part.exists(), "the queue still has a use for it");
+        } else {
+            wait_until("the recorded partial file to go", || !part.exists());
+        }
+        assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_partial_file_in_use_is_deleted_by_a_later_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(t) = TestApp::new("legacy-locked") else { return };
+    std::fs::create_dir_all(&t.out).unwrap();
+    let (part, other, own) = (t.out.join("old.mp4.part"), t.out.join("old.mp4.ytdl"), t.out.join("old.mp4"));
+    std::fs::write(&part, b"partial").unwrap();
+    std::fs::write(&other, b"state").unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let job = serde_json::json!({"id": id, "url": "https://fixture.invalid/hang/old", "title": "Old", "options": {}, "status": "paused", "progress": 0, "createdAt": 1, "partialFiles": [own]});
+    t.state().jobs.lock().unwrap().push(serde_json::from_value(job).unwrap());
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&part).unwrap();
+    downloader::cancel(t.handle(), &id);
+    wait_until("the other partial file to go", || !other.exists());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(part.exists());
+    assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains("old.mp4"), "nothing remembers it");
+    let t = t.restart_after(|_| drop(lock));
+    wait_until("the partial file to go", || !part.exists());
+    wait_until("its record to go", || t.state().pending_cleanup.lock().unwrap().is_empty());
 }
