@@ -3388,11 +3388,12 @@ fn a_cancel_whose_save_took_too_long_is_remembered_by_the_queue() {
     assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
 }
 
-/// A worker opens a work folder for an attempt that is over, and cannot save the queue. Nothing but
-/// that worker knows of the folder.
+/// A worker opens a work folder for a download that has been cancelled or removed, and cannot save
+/// the queue. Nothing but that worker knows of the folder.
 #[test]
-fn a_folder_opened_for_an_attempt_that_is_over_is_remembered_when_the_queue_cannot_be_saved() {
-    for way in ["tried again", "removed"] {
+fn a_folder_opened_after_a_cancel_is_remembered_when_the_queue_cannot_be_saved() {
+    // The last had a folder from an earlier start, which the cancel deletes and forgets.
+    for way in ["tried again", "removed", "cancelled"] {
         let Some((t, disk)) = with_slow_queue("retired-slow-save") else { return };
         t.state().settings.lock().unwrap().max_concurrent = 1;
         let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
@@ -3400,16 +3401,31 @@ fn a_folder_opened_for_an_attempt_that_is_over_is_remembered_when_the_queue_cann
         let id = t.enqueue("https://fixture.invalid/hang/retired");
         let name = crate::download_files::folder_name(&id, 0);
         let folder = t.out.join(crate::download_files::WORK_DIR).join(&name);
-        let (app, job) = (t.handle().clone(), id.clone());
+        if way == "cancelled" {
+            downloader::pause(t.handle(), &id);
+            let (workspace, _) = crate::download_files::open_workspace(&t.out, &id, 0).unwrap();
+            t.state().jobs.lock().unwrap().iter_mut().find(|job| job.id == id).unwrap().workspace = Some(workspace);
+            downloader::resume(t.handle(), &id);
+        }
+        let (app, job, old) = (t.handle().clone(), id.clone(), folder.clone());
         let (arrived, there) = std::sync::mpsc::channel();
         let (go, going) = std::sync::mpsc::channel::<()>();
         crate::test_points::at("preparing", &id, move || {
-            if way == "removed" {
-                downloader::remove(&app, &job).unwrap();
-            } else {
-                downloader::cancel(&app, &job);
-                downloader::resume(&app, &job);
-            }
+            // Not on this thread: the runtime keeps what a worker of its own starts for that worker.
+            let presses = std::thread::spawn(move || match way {
+                "removed" => downloader::remove(&app, &job).unwrap(),
+                "tried again" => {
+                    downloader::cancel(&app, &job);
+                    downloader::resume(&app, &job);
+                }
+                _ => {
+                    downloader::cancel(&app, &job);
+                    wait_until("the old folder to go", || !old.exists());
+                    let settled = || app.state::<AppState>().jobs.lock().unwrap().iter().any(|j| j.id == job && !j.cancel_requested);
+                    wait_until("the cancel to be settled", || settled() && app.state::<AppState>().pending_cleanup.lock().unwrap().is_empty());
+                }
+            });
+            presses.join().unwrap();
             arrived.send(()).unwrap();
             let _ = going.recv_timeout(Duration::from_secs(20));
             Ok(())

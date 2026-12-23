@@ -2626,12 +2626,16 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     let state = app.state::<AppState>();
     #[cfg(test)]
     let _ = crate::test_points::reached("settling", id);
-    // Cancelled and tried again before its tool ran, which it then did not, or removed before this
-    // worker was registered. The queue names no such folder: the cancel may have deleted it before
-    // it was opened again. So it is recorded here, whether or not the queue can be saved now.
-    let retired = outcome.workspace.take_if(|folder| match find_job(app, id) {
-        Some(job) => job.attempt != folder.attempt,
-        None => !state.running.lock().unwrap().contains_key(id),
+    // Cancelled before its tool ran, which it then did not, and maybe tried again since; or removed.
+    // Nobody could ask this worker, so nothing here settles that. The cancel may have deleted the
+    // folder before it was opened again, and forgotten it. So it is recorded here, whether or not
+    // the queue can be saved now.
+    let retired = outcome.workspace.take_if(|folder| {
+        let unasked = !state.running.lock().unwrap().contains_key(id);
+        match find_job(app, id) {
+            Some(job) => job.attempt != folder.attempt || (unasked && job.status == JobStatus::Cancelled),
+            None => unasked,
+        }
     });
     if retired.is_some() {
         let item = PendingCleanup { job_id: id.to_string(), workspace: retired, legacy: Vec::new() };
