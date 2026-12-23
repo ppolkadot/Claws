@@ -47,6 +47,9 @@ struct Tree {
     unending: Mutex<Option<hooks::Unending>>,
 }
 
+#[cfg(all(test, windows))]
+mod start_report;
+
 /// What tests can do to a tree, and the points where they can act.
 #[cfg(test)]
 pub(crate) mod hooks {
@@ -276,6 +279,10 @@ fn spawn_with(
     } else {
         None
     };
+    #[cfg(all(test, windows))]
+    if let Some(Err(error)) = &resumed {
+        start_report::print(&child, error);
+    }
     match resumed {
         Some(resumed) => resumed.map(|()| Some(child)),
         None => {
@@ -302,8 +309,8 @@ pub async fn output(command: &mut Command) -> io::Result<Output> {
 mod job {
     use std::{
         io,
-        mem::offset_of,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        time::{Duration, Instant},
     };
 
     use tokio::process::{Child, Command};
@@ -347,22 +354,60 @@ mod job {
     /// thread (and offers it on nightly only), so the thread is looked up, among the threads of
     /// this process alone: a walk of every thread on the PC takes tens of milliseconds.
     ///
-    /// Fails unless the process is exactly as it was created, with one thread, suspended once.
+    /// Fails unless the process has the one thread it was created with, and that one never ran.
     /// Anything else means another program had a hand in it, and nobody can say what runs.
     pub fn resume(child: &Child) -> io::Result<()> {
         let id = child.id().ok_or(io::ErrorKind::NotFound)?;
-        let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, only_thread(child)?)?.0) };
+        let thread_id = only_thread(child)?;
+        let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, thread_id)?.0) };
         let thread = HANDLE(thread.as_raw_handle());
         // The id is from a snapshot: only touch the thread if it still is this process's.
         if unsafe { GetProcessIdOfThread(thread) } != id {
             return Err(interfered());
         }
-        match unsafe { ResumeThread(thread) } {
+        let suspended = unsafe { ResumeThread(thread) };
+        #[cfg(test)]
+        super::start_report::resumed(suspended);
+        match suspended {
             u32::MAX => Err(io::Error::last_os_error()),
+            // It was running already, and may have started something outside its job.
+            0 => Err(interfered()),
             1 => Ok(()),
-            // 0: it was running already. More: it still is suspended.
-            _ => Err(interfered()),
+            // It never ran either, and another program has suspended it too.
+            _ => let_go(child, thread_id),
         }
+    }
+
+    /// How long another program may keep a new tool suspended. The caller can hold locks that
+    /// the window waits for, so not long.
+    const HELD_FOR: Duration = Duration::from_millis(500);
+
+    /// Waits for another program to let go of a tool that Claws itself has let go of already.
+    /// Programs that load code of their own into every new process (Windhawk does) suspend its
+    /// thread for some milliseconds, and may be doing that just when Claws lets it run.
+    ///
+    /// Only looks. Claws has undone its own suspension and never undoes another program's; a
+    /// tool that is still suspended after a while is refused, and so ended.
+    fn let_go(child: &Child, thread: u32) -> io::Result<()> {
+        let process = HANDLE(child.raw_handle().ok_or(io::ErrorKind::NotFound)?);
+        let began = Instant::now();
+        loop {
+            match threads(process) {
+                // Without that thread, it has run and ended.
+                Ok(threads) if threads.iter().all(|t| t.ThreadId != thread || t.SuspendCount == 0) => break,
+                Ok(_) => {}
+                // An ending process cannot be looked at. Its exit code says the rest.
+                Err(_) if unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0 => break,
+                Err(error) => return Err(error),
+            }
+            if began.elapsed() >= HELD_FOR {
+                return Err(interfered());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        #[cfg(test)]
+        eprintln!("START WAITED {:?} for another program to let go of process {:?}", began.elapsed(), child.id());
+        Ok(())
     }
 
     fn interfered() -> io::Error {
@@ -371,11 +416,23 @@ mod job {
 
     /// The id of the one thread a new process has.
     pub(super) fn only_thread(child: &Child) -> io::Result<u32> {
-        let threads = Threads::of(HANDLE(child.raw_handle().ok_or(io::ErrorKind::NotFound)?))?;
-        match (threads.next()?, threads.next()?) {
-            (Some(thread), None) => Ok(thread),
+        let threads = threads(HANDLE(child.raw_handle().ok_or(io::ErrorKind::NotFound)?))?;
+        #[cfg(test)]
+        super::start_report::threads_before(&threads);
+        match threads.as_slice() {
+            [thread] => Ok(thread.ThreadId),
             _ => Err(interfered()),
         }
+    }
+
+    /// The threads a process has now.
+    pub(super) fn threads(process: HANDLE) -> io::Result<Vec<PSS_THREAD_ENTRY>> {
+        let snapshot = Threads::of(process)?;
+        let mut threads = Vec::new();
+        while let Some(thread) = snapshot.next()? {
+            threads.push(thread);
+        }
+        Ok(threads)
     }
 
     /// A snapshot of one process's threads, and how far it has been read.
@@ -391,17 +448,17 @@ mod job {
             Ok(threads)
         }
 
-        /// The id of the next thread, read out of plain bytes: the entry has padding, so the
-        /// struct itself may not be lent out as a slice of bytes.
-        fn next(&self) -> io::Result<Option<u32>> {
-            const AT: usize = offset_of!(PSS_THREAD_ENTRY, ThreadId);
+        /// The next thread, read out of plain bytes: the entry has padding, so the struct itself
+        /// may not be lent out as a slice of bytes.
+        fn next(&self) -> io::Result<Option<PSS_THREAD_ENTRY>> {
             let mut entry = ThreadEntry([0; size_of::<PSS_THREAD_ENTRY>()]);
             match WIN32_ERROR(unsafe { PssWalkSnapshot(self.0, PSS_WALK_THREADS, self.1, Some(&mut entry.0)) }) {
                 ERROR_NO_MORE_ITEMS => Ok(None),
                 result => {
                     result.ok()?;
-                    let id = entry.0[AT..].first_chunk().expect("the id is within the entry");
-                    Ok(Some(u32::from_ne_bytes(*id)))
+                    // SAFETY: as large and aligned as the entry, and initialised. It is made of
+                    // numbers and raw pointers, for which any value is valid.
+                    Ok(Some(unsafe { entry.0.as_ptr().cast::<PSS_THREAD_ENTRY>().read() }))
                 }
             }
         }
@@ -996,6 +1053,60 @@ pub(crate) mod tests {
     }
 
     /// Another program can suspend or resume a new process as well.
+    /// Suspends a new tool's thread once more, as a program that puts code of its own into every
+    /// new process does, and lets go of it again after `held`.
+    fn suspended_by_another_program(child: &Child, held: Duration, place: &Place) -> std::thread::JoinHandle<u32> {
+        use windows::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+        let thread = unsafe { OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME, false, job::only_thread(child).unwrap()).unwrap().0) };
+        assert_eq!(unsafe { SuspendThread(HANDLE(thread.as_raw_handle())) }, 1);
+        let log = place.root.join("fixture-starts.log");
+        std::thread::spawn(move || {
+            std::thread::sleep(held);
+            assert!(!log.exists(), "it ran although another program had it suspended");
+            unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_another_program_suspends_for_a_moment_runs_once_that_lets_go() {
+        let tool = tool_or_skip!();
+        let place = Place::new("owned-held-shortly");
+        let mut other = None;
+        let mut child = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| {
+            job.assign(child)?;
+            other = Some(suspended_by_another_program(child, Duration::from_millis(100), &place));
+            Ok(())
+        }, |_| true).expect("it was only held for a moment").unwrap();
+        // Claws took back its own suspension and no other: the last one was left to its owner.
+        assert_eq!(other.unwrap().join().unwrap(), 1);
+        let descendant = reported_child(&mut child).await;
+        assert!(descendant.in_job(&child.tree()));
+        child.kill().await.unwrap();
+        assert!(descendant.ends_within(SOON));
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_comes_while_another_program_holds_a_tool_ends_it() {
+        let tool = tool_or_skip!();
+        let place = Place::new("owned-held-stopped");
+        let (mut other, mut stop) = (None, None);
+        let mut child = spawn_with(&mut command(&tool, &place, "hold-tree"), |job, child| {
+            job.assign(child)?;
+            other = Some(suspended_by_another_program(child, Duration::from_millis(150), &place));
+            Ok(())
+        }, |tree| {
+            stop = Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                tree.terminate();
+            }));
+            true
+        }).expect("it was only held for a moment").unwrap();
+        tokio::time::timeout(SOON, child.wait()).await.expect("it ends").unwrap();
+        assert!(child.tree().gone());
+        stop.unwrap().join().unwrap();
+        other.unwrap().join().unwrap();
+    }
+
     #[tokio::test]
     async fn a_tool_that_is_not_held_exactly_as_claws_created_it_is_ended() {
         use windows::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
@@ -1010,7 +1121,7 @@ pub(crate) mod tests {
             assert_eq!(unsafe { SuspendThread(HANDLE(thread.as_raw_handle())) }, 1);
             Ok(())
         }, |_| true);
-        assert!(refused.is_err(), "a tool that is still suspended was taken for a running one");
+        assert!(refused.is_err_and(|error| error.to_string().contains("interfered")), "a tool that is still suspended was taken for a running one");
         assert!(process.unwrap().ends_within(SOON), "it is still there");
         assert!(!place.ran());
 
@@ -1096,6 +1207,100 @@ pub(crate) mod tests {
             QueryInformationJobObject(Some(job.handle()), JobObjectExtendedLimitInformation, (&raw mut limits).cast(), size_of_val(&limits) as u32, None).unwrap();
         }
         assert_eq!(limits.BasicLimitInformation.LimitFlags, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, "kill on close, and no way to break away");
+    }
+
+    /// Not a test: starts many tools at once, as Claws does, and prints what is known about each
+    /// one that is refused. Then it holds some more as they are created, without running them, and
+    /// prints whether another program suspends their only thread meanwhile, and for how long.
+    ///
+    /// `CLAWS_STARTS` is how many to start. `CLAWS_START_TOOL` is another copy of the fixture tool.
+    /// With `CLAWS_START_JOB` all of it happens inside one more job.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn what_other_programs_do_to_new_tools() {
+        const AT_ONCE: usize = 12;
+        const HELD: Duration = Duration::from_millis(2500);
+        let Some(starts) = std::env::var("CLAWS_STARTS").ok().and_then(|n| n.parse::<usize>().ok()) else { return };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        if std::env::var_os("CLAWS_START_JOB").is_some() {
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", "owned_process::tests::what_other_programs_do_to_new_tools", "--ignored", "--nocapture"]).env_remove("CLAWS_START_JOB");
+            let status = runtime.block_on(async { spawn(&mut again).unwrap().wait().await }).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let tool = std::env::var_os("CLAWS_START_TOOL").map(PathBuf::from).or_else(fixture_tool).unwrap();
+        let _inside = runtime.enter();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let began = Instant::now();
+        let refused: usize = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..AT_ONCE)
+                .map(|_| {
+                    let (tool, next, runtime) = (&tool, &next, &runtime);
+                    scope.spawn(move || {
+                        let _inside = runtime.enter();
+                        let mut refused = 0;
+                        while next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < starts {
+                            let place = Place::new("start-many");
+                            let mut command = command(tool, &place, "fail");
+                            command.stdout(Stdio::null()).stderr(Stdio::null());
+                            match spawn(&mut command) {
+                                Ok(mut child) => {
+                                    assert_eq!(runtime.block_on(child.wait()).unwrap().code(), Some(1));
+                                    assert!(place.ran());
+                                }
+                                Err(error) => {
+                                    refused += 1;
+                                    eprintln!("  refused: {error}; its code ran: {}", place.ran());
+                                }
+                            }
+                        }
+                        refused
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).sum()
+        });
+        println!("STARTS {starts}, refused {refused}, in {:?}", began.elapsed());
+
+        let suspensions: Vec<Vec<(Duration, u16)>> = std::thread::scope(|scope| {
+            let held: Vec<_> = (0..AT_ONCE * 4)
+                .map(|_| {
+                    let (tool, runtime) = (&tool, &runtime);
+                    scope.spawn(move || {
+                        let _inside = runtime.enter();
+                        let place = Place::new("start-held");
+                        let job = job::Job::new().unwrap();
+                        let child = job::create_suspended(command(tool, &place, "fail").kill_on_drop(true)).unwrap();
+                        job.assign(&child).unwrap();
+                        let process = HANDLE(child.raw_handle().unwrap());
+                        let (began, mut seen) = (Instant::now(), vec![(Duration::ZERO, 1)]);
+                        while began.elapsed() < HELD {
+                            let threads = job::threads(process).unwrap();
+                            let suspended = threads.iter().map(|thread| thread.SuspendCount).max().unwrap() + (threads.len() as u16 - 1) * 100;
+                            if seen.last().unwrap().1 != suspended {
+                                seen.push((began.elapsed(), suspended));
+                            }
+                            std::thread::sleep(Duration::from_micros(100));
+                        }
+                        assert!(!place.ran());
+                        seen
+                    })
+                })
+                .collect();
+            held.into_iter().map(|held| held.join().unwrap()).collect()
+        });
+        let mut lengths: Vec<Duration> = suspensions.iter().flat_map(|seen| seen.windows(2)).filter(|two| two[0].1 > 1).map(|two| two[1].0 - two[0].0).collect();
+        lengths.sort();
+        println!(
+            "HELD {}: {} were suspended by another program, {} times in all; still at the end: {}; for {:?}",
+            suspensions.len(),
+            suspensions.iter().filter(|seen| seen.len() > 1).count(),
+            lengths.len(),
+            suspensions.iter().filter(|seen| seen.last().unwrap().1 != 1).count(),
+            lengths,
+        );
+        println!("HELD in detail: {:?}", &suspensions[..6]);
     }
 
     /// Not a test: the stand-in for Claws that the next test ends abruptly. It starts a tool as
