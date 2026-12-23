@@ -1792,7 +1792,7 @@ async fn execute(app: &AppHandle, id: &str, allow_cache: bool) -> Outcome {
     let settings = state.settings.lock().unwrap().clone();
     let (execution, workspace, manifest) = match prepare(app, &job, &settings).await {
         Ok(prepared) => prepared,
-        Err(message) => return Outcome::failed(message),
+        Err((message, workspace)) => return Outcome { workspace, ..Outcome::failed(message) },
     };
     #[cfg(test)]
     let _ = crate::test_points::reached("prepared", id);
@@ -2332,12 +2332,13 @@ fn handle_line(
 
 /// Binds the job's settings and opens its work folder the first time it starts; later
 /// starts reuse both, whatever the settings say now. Saved before yt-dlp starts, so every
-/// file it writes already has a recorded owner.
+/// file it writes already has a recorded owner. An error comes with the work folder if that has
+/// been opened: the job may be past this attempt, and then only the worker knows of it.
 async fn prepare(
     app: &AppHandle,
     job: &Job,
     settings: &Settings,
-) -> std::result::Result<(JobExecution, WorkspaceRef, download_files::Manifest), String> {
+) -> std::result::Result<(JobExecution, WorkspaceRef, download_files::Manifest), (String, Option<WorkspaceRef>)> {
     let first_start = job.execution.is_none();
     let execution = job.execution.clone().unwrap_or_else(|| {
         let mut frozen = JobExecution::freeze(settings, job.options.fast_save);
@@ -2349,7 +2350,7 @@ async fn prepare(
     });
     // However it came to be started again.
     if job.workspace.as_ref().is_some_and(|workspace| quarantined(app, workspace)) {
-        return Err(QUARANTINED.into());
+        return Err((QUARANTINED.into(), None));
     }
     let output = execution.output_dir.clone();
     let id = job.id.clone();
@@ -2358,8 +2359,8 @@ async fn prepare(
     let _ = crate::test_points::reached("preparing", &job.id);
     let (workspace, manifest) = tokio::task::spawn_blocking(move || download_files::open_workspace(&output, &id, attempt))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Cannot use the output folder: {e}"))?;
+        .map_err(|e| (e.to_string(), None))?
+        .map_err(|e| (format!("Cannot use the output folder: {e}"), None))?;
     if first_start || job.workspace.as_ref() != Some(&workspace) {
         if first_start && !job.partial_files.is_empty() {
             notify(
@@ -2380,9 +2381,9 @@ async fn prepare(
     }
     // Every start: the job's settings, work folder and state are on disk before yt-dlp
     // may write a byte. A failed save starts nothing and keeps the work folder.
-    flush_queue_async(app)
-        .await
-        .map_err(|e| format!("{e} The download was not started and nothing was lost. Press Try Again once the problem is fixed."))?;
+    if let Err(e) = flush_queue_async(app).await {
+        return Err((format!("{e} The download was not started and nothing was lost. Press Try Again once the problem is fixed."), Some(workspace)));
+    }
     Ok((execution, workspace, manifest))
 }
 
@@ -2694,11 +2695,18 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     let state = app.state::<AppState>();
     #[cfg(test)]
     let _ = crate::test_points::reached("settling", id);
-    // Cancelled and tried again before its tool ran, which it then did not. The cancel may have
-    // deleted the folder before this worker opened it again.
-    let retired = outcome.workspace.take_if(|folder| find_job(app, id).is_some_and(|job| job.attempt != folder.attempt));
+    // Cancelled and tried again before its tool ran, which it then did not, or removed before this
+    // worker was registered. The queue names no such folder: the cancel may have deleted it before
+    // it was opened again. So it is recorded here, whether or not the queue can be saved now.
+    let retired = outcome.workspace.take_if(|folder| match find_job(app, id) {
+        Some(job) => job.attempt != folder.attempt,
+        None => !state.running.lock().unwrap().contains_key(id),
+    });
     if retired.is_some() {
-        spawn_cleanup(app, PendingCleanup::new(id, retired, Vec::new()));
+        let item = PendingCleanup::new(id, retired, Vec::new());
+        let (handle, record) = (app.clone(), item.clone());
+        let _ = tokio::task::spawn_blocking(move || remember_cleanup(&handle, &record).map(|_| ())).await;
+        spawn_cleanup(app, item);
     }
     // Library first, then the queue, then the work folder: a crash between any two leaves
     // a record that completes the job at the next start.

@@ -3387,6 +3387,46 @@ fn a_cancel_whose_save_took_too_long_is_remembered_by_the_queue() {
     assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
 }
 
+/// A worker opens a work folder for an attempt that is over, and cannot save the queue. Nothing but
+/// that worker knows of the folder.
+#[test]
+fn a_folder_opened_for_an_attempt_that_is_over_is_remembered_when_the_queue_cannot_be_saved() {
+    for way in ["tried again", "removed"] {
+        let Some((t, disk)) = with_slow_queue("retired-slow-save") else { return };
+        t.state().settings.lock().unwrap().max_concurrent = 1;
+        let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+        t.wait_job(&blocker, running, "the first download to run");
+        let id = t.enqueue("https://fixture.invalid/hang/retired");
+        let name = crate::download_files::folder_name(&id, 0);
+        let folder = t.out.join(crate::download_files::WORK_DIR).join(&name);
+        let (app, job) = (t.handle().clone(), id.clone());
+        let (arrived, there) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        crate::test_points::at("preparing", &id, move || {
+            if way == "removed" {
+                downloader::remove(&app, &job).unwrap();
+            } else {
+                downloader::cancel(&app, &job);
+                downloader::resume(&app, &job);
+            }
+            arrived.send(()).unwrap();
+            let _ = going.recv_timeout(Duration::from_secs(20));
+            Ok(())
+        });
+        downloader::pause(t.handle(), &blocker);
+        there.recv_timeout(ARRIVES).unwrap();
+        let slow = disk.lock().unwrap();
+        go.send(()).unwrap();
+        wait_until("the folder", || folder.exists());
+        let recorded = || std::fs::read_to_string(t.dir.join("cleanup.json")).is_ok_and(|text| text.contains(&name));
+        wait_until(&format!("the folder to be recorded ({way})"), recorded);
+        assert!(folder.exists(), "{way}: deleted before the queue was saved");
+        drop(slow);
+        let _t = t.restart();
+        wait_until(&format!("the folder to go ({way})"), || !folder.exists());
+    }
+}
+
 /// A legacy download that was cancelled, and then tried again: it has no work folder yet, and no
 /// longer names its partial files.
 #[test]
