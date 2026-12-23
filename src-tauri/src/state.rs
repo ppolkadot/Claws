@@ -75,6 +75,8 @@ pub struct AppState {
     /// Source of `Job::revision`; only advanced with the jobs lock held.
     pub job_revision: AtomicU64,
     pub queue_writer: QueueWriter,
+    #[cfg(test)]
+    pub download_notice_probe: Mutex<Option<std::sync::mpsc::Sender<(bool, bool)>>>,
 }
 
 impl AppState {
@@ -117,6 +119,8 @@ impl AppState {
             free_space: Box::new(crate::disk_budget::free_bytes),
             job_revision: AtomicU64::new(0),
             queue_writer,
+            #[cfg(test)]
+            download_notice_probe: Mutex::new(None),
         }
     }
 

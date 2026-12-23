@@ -659,7 +659,7 @@ fn library_entries(t: &TestApp, id: &str) -> usize {
 
 /// A finished download whose Library entry could not be saved: published, failed, and
 /// still in the queue with its work folder.
-fn published_but_not_recorded(t: &TestApp, name: &str) -> (String, PathBuf) {
+pub(crate) fn published_but_not_recorded(t: &TestApp, name: &str) -> (String, PathBuf) {
     t.block("history.json");
     let id = t.enqueue(&format!("https://fixture.invalid/ok/{name}"));
     let job = t.wait_job(&id, |j| j.status == JobStatus::Failed, "the Library save to fail");
@@ -672,6 +672,20 @@ fn published_but_not_recorded(t: &TestApp, name: &str) -> (String, PathBuf) {
     assert_eq!(manifest.state, crate::download_files::Publication::Published);
     assert!(t.saved_queue().iter().any(|j| j.id == id), "the queue must keep the job");
     (id, workspace)
+}
+
+#[test]
+fn runtime_hotfix_download_notice_runs_with_queue_locks_released() {
+    let Some(t) = TestApp::new("notice-queue-locks") else { return };
+    t.state().settings.lock().unwrap().notify_when_done = true;
+    let (send, receive) = std::sync::mpsc::channel();
+    *t.state().download_notice_probe.lock().unwrap() = Some(send);
+
+    let id = t.enqueue("https://fixture.invalid/ok/notice");
+    // Wait on the notice first so the test itself cannot contend for the jobs lock.
+    assert_eq!(receive.recv_timeout(Duration::from_secs(5)).expect("one completion notice"), (true, true));
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Completed);
+    assert!(receive.try_recv().is_err(), "completion must not notify twice");
 }
 
 #[test]

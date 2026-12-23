@@ -43,6 +43,16 @@ pub fn finished_notice(job: &crate::downloader::Job) -> Option<(&'static str, St
 
 pub fn notify_finished(app: &AppHandle, job: &crate::downloader::Job) {
     let Some((title, body)) = finished_notice(job) else { return };
+    #[cfg(test)]
+    {
+        let state = app.state::<AppState>();
+        let probe = state.download_notice_probe.lock().unwrap().clone();
+        if let Some(probe) = probe {
+            let running_available = state.running.try_lock().is_ok();
+            let jobs_available = state.jobs.try_lock().is_ok();
+            let _ = probe.send((running_available, jobs_available));
+        }
+    }
     deliver_notice(app, title, body);
 }
 
@@ -67,7 +77,20 @@ pub fn notify_export_finished(app: &AppHandle, outcome: &crate::workshop::Wallpa
 }
 
 fn deliver_notice(app: &AppHandle, title: &'static str, body: String) {
-    let enabled = app.state::<AppState>().settings.lock().unwrap().notify_when_done;
+    let state = app.state::<AppState>();
+    if state.shutting_down.load(Ordering::SeqCst) || !state.settings.lock().unwrap().notify_when_done {
+        return;
+    }
+    // Don't make a finishing worker wait for the main thread, which may be quitting.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_notice(&handle, title, body));
+}
+
+fn show_notice(app: &AppHandle, title: &'static str, body: String) {
+    let state = app.state::<AppState>();
+    if state.shutting_down.load(Ordering::SeqCst) || !state.settings.lock().unwrap().notify_when_done {
+        return;
+    }
     let (visible, focused, minimized) = match app.get_webview_window("main") {
         Some(window) => (
             window.is_visible().unwrap_or(false),
@@ -76,7 +99,7 @@ fn deliver_notice(app: &AppHandle, title: &'static str, body: String) {
         ),
         None => (false, false, false),
     };
-    if !should_notify(enabled, visible, focused, minimized) {
+    if !should_notify(true, visible, focused, minimized) {
         return;
     }
     // The test runtime has no notification plugin.

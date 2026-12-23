@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -1146,6 +1146,15 @@ pub fn clear_finished(app: &AppHandle) {
     persist_queue(app);
 }
 
+/// Unknown, publishing and published workspaces must be left for recovery.
+fn shutdown_can_discard(item: &PendingCleanup) -> bool {
+    match &item.workspace {
+        Some(workspace) => download_files::verify(workspace, &item.job_id)
+            .is_ok_and(|manifest| matches!(manifest.state, Publication::Active | Publication::Ready)),
+        None => !item.legacy.is_empty(),
+    }
+}
+
 /// Called once as the app exits. Raises `shutting_down` (nothing new can start), kills
 /// every download and lookup tree, waits for the workers to settle, then fixes up what
 /// they did not and saves the queue, so jobs come back paused.
@@ -1179,30 +1188,70 @@ pub fn shutdown(app: &AppHandle) {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    // A stop request is not a final outcome. In particular finish() can clear a Cancel
+    // after publication, even when Library persistence fails and the queue still has the job.
+    let workers_settled = state.workers.load(Ordering::SeqCst) == 0;
+    let jobs_after_stop = {
+        let jobs = state.jobs.lock().unwrap();
+        jobs.iter()
+            .filter(|job| stopping.iter().any(|(id, _, intent, _, _)| id == &job.id && *intent == Intent::Cancel))
+            .map(|job| (job.id.clone(), (job.attempt, job.cancel_requested, PendingCleanup::of(job))))
+            .collect::<HashMap<_, _>>()
+    };
+    // Check markers without holding queue locks. If a worker timed out, the marker could
+    // still change, so only finish() owns that operation's cancellation and cleanup.
+    let mut discard = HashMap::new();
+    let mut removed = Vec::new();
+    if workers_settled {
+        for (id, _, intent, legacy, workspace) in stopping {
+            if intent != Intent::Cancel {
+                continue;
+            }
+            match jobs_after_stop.get(&id) {
+                Some((_, true, item)) if shutdown_can_discard(item) => {
+                    discard.insert(id, item.clone());
+                }
+                None => {
+                    let item = PendingCleanup { job_id: id, workspace, legacy };
+                    if shutdown_can_discard(&item) {
+                        removed.push(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut leftovers = Vec::new();
     {
         let mut jobs = state.jobs.lock().unwrap();
         for job in jobs.iter_mut() {
-            let intent = stopping.iter().find(|(id, ..)| *id == job.id).map(|s| s.2);
-            if intent == Some(Intent::Cancel) && job.status != JobStatus::Completed {
-                job.status = JobStatus::Cancelled;
-                job.cancel_requested = true;
-                leftovers.push(PendingCleanup::of(job));
-                job.partial_files.clear();
-                job.revision = next_revision(&state);
-            } else if job.status.is_active() || job.status == JobStatus::Queued {
+            let mut changed = false;
+            if job.cancel_requested
+                && !matches!(job.status, JobStatus::Completed | JobStatus::Cancelled)
+                && jobs_after_stop.get(&job.id).is_some_and(|(attempt, _, _)| *attempt == job.attempt)
+            {
+                if let Some(item) = discard.remove(&job.id).filter(|item| item == &PendingCleanup::of(job)) {
+                    job.status = JobStatus::Cancelled;
+                    job.partial_files.clear();
+                    leftovers.push(item);
+                } else {
+                    // A persisted Cancel would otherwise let startup cleanup delete an
+                    // unreadable or still-publishing recovery marker.
+                    job.cancel_requested = false;
+                }
+                changed = true;
+            }
+            if job.status.is_active() || job.status == JobStatus::Queued {
                 job.status = JobStatus::Paused;
+                changed = true;
+            }
+            if changed {
                 job.speed = None;
                 job.eta = None;
                 job.revision = next_revision(&state);
             }
         }
-    }
-    for (id, _, intent, cleanup, workspace) in stopping {
-        // Removed from the list while running: only the handed-over files are left.
-        if intent == Intent::Cancel && !leftovers.iter().any(|l| l.job_id == id) {
-            leftovers.push(PendingCleanup { job_id: id, workspace, legacy: cleanup });
-        }
+        leftovers.extend(removed.into_iter().filter(|item| jobs.iter().all(|job| job.id != item.job_id)));
     }
     // The cancellations are saved before anything is deleted, so no deleted file can
     // belong to a job that comes back paused. If that save fails, nothing is deleted.
@@ -2079,14 +2128,6 @@ async fn run_job(app: AppHandle, id: String) {
 
 /// Final status for a job whose process exited. Success always wins, so a pause or
 /// cancel that arrived as it completed cannot hide a finished file.
-fn settle(app: &AppHandle, id: &str, intent: Intent, outcome: &Outcome) -> Option<Job> {
-    let settled = settle_status(app, id, intent, outcome);
-    if let Some(job) = find_job(app, id) {
-        crate::desktop::notify_finished(app, &job);
-    }
-    settled
-}
-
 fn settle_status(app: &AppHandle, id: &str, intent: Intent, outcome: &Outcome) -> Option<Job> {
     if outcome.success {
         return update_job(app, id, |j| {
@@ -2163,7 +2204,7 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
     let mut completed = None;
     // Remove the entry and settle the job in one critical section. A cancel is sticky
     // (nothing downgrades it), so the files it leaves are collected right there.
-    let cancelled = {
+    let (cancelled, notice) = {
         let mut running = state.running.lock().unwrap();
         let entry = running.remove(id);
         // Clear even a cancel that arrived during the asynchronous Library save.
@@ -2176,7 +2217,7 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
             Some(intent) => intent,
             None => Intent::None,
         };
-        if intent == Intent::Cancel && !outcome.success {
+        let cancelled = if intent == Intent::Cancel && !outcome.success {
             let job = find_job(app, id);
             let mut item = match &job {
                 Some(job) => PendingCleanup::of(job),
@@ -2189,13 +2230,18 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
             item.workspace = item.workspace.or_else(|| outcome.workspace.clone());
             item.legacy.sort();
             item.legacy.dedup();
-            settle(app, id, intent, &outcome);
+            settle_status(app, id, intent, &outcome);
             Some(item)
         } else {
-            completed = settle(app, id, intent, &outcome);
+            completed = settle_status(app, id, intent, &outcome);
             None
-        }
+        };
+        (cancelled, find_job(app, id))
     };
+    // Window and OS notification work must never run while holding queue locks.
+    if let Some(job) = notice {
+        crate::desktop::notify_finished(app, &job);
+    }
     if let Some(item) = cancelled.filter(|i| !i.is_empty()) {
         // The process tree is gone, but Windows may release its handles a moment later;
         // `remove_workspace` retries, and a folder still in use is retried at next start.
@@ -2245,6 +2291,65 @@ pub(crate) fn remove_partials_now(files: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime_hotfix_published_before_quit(
+        tag: &str,
+        cancel_requested: bool,
+    ) -> Option<(crate::lifecycle_tests::TestApp, String, std::path::PathBuf)> {
+        let t = crate::lifecycle_tests::TestApp::new(tag)?;
+        let (id, workspace) = crate::lifecycle_tests::published_but_not_recorded(&t, "quitpublished");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while t.state().workers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(t.state().workers.load(Ordering::SeqCst), 0);
+        let app = t.handle();
+        let saved = find_job(app, &id).unwrap();
+        // Represent the captured stop request as the job's durable publication wins.
+        t.state().running.lock().unwrap().insert(id.clone(), Running {
+            pid: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: saved.workspace,
+        });
+        update_job(app, &id, |job| job.cancel_requested = cancel_requested);
+        Some((t, id, workspace))
+    }
+
+    #[test]
+    fn runtime_hotfix_shutdown_does_not_reapply_a_stale_cancel_to_a_published_download() {
+        for cancel_requested in [false, true] {
+            let Some((t, id, workspace)) = runtime_hotfix_published_before_quit(
+                "shutdown-published",
+                cancel_requested,
+            ) else { return };
+            let t = t.restart_after(|dir| {
+                assert!(workspace.join(download_files::MARKER).is_file(), "published recovery marker must survive Quit");
+                let mut notes = Vec::new();
+                let persisted = crate::queue_writer::load(&dir.join("queue.json"), &mut notes).unwrap();
+                assert!(persisted.iter().any(|job| job.id == id && !job.cancel_requested));
+                std::fs::remove_dir(dir.join("history.json")).unwrap();
+            });
+            assert_eq!(find_job(t.handle(), &id).unwrap().status, JobStatus::Completed);
+            assert_eq!(t.state().history.lock().unwrap().iter().filter(|item| item.id == id).count(), 1);
+            assert_eq!(t.starts().len(), 1, "restart must not download again");
+        }
+    }
+
+    #[test]
+    fn runtime_hotfix_shutdown_preserves_an_unreadable_recovery_marker() {
+        let Some((t, id, workspace)) = runtime_hotfix_published_before_quit(
+            "shutdown-unknown-marker",
+            true,
+        ) else { return };
+        let marker = workspace.join(download_files::MARKER);
+        let unreadable = b"not a valid manifest";
+        std::fs::write(&marker, unreadable).unwrap();
+        let t = t.restart_after(|dir| {
+            let mut notes = Vec::new();
+            let persisted = crate::queue_writer::load(&dir.join("queue.json"), &mut notes).unwrap();
+            assert!(persisted.iter().any(|job| job.id == id && !job.cancel_requested));
+        });
+        assert_eq!(std::fs::read(&marker).unwrap(), unreadable);
+        assert!(find_job(t.handle(), &id).is_some());
+    }
 
     fn budget_for(format: &str, fast_save: bool, embed_metadata: bool) -> Budget {
         let options = DownloadOptions { mode: "audio".into(), audio_format: format.into(), fast_save, ..DownloadOptions::default() };
