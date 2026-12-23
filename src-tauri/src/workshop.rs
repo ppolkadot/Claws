@@ -66,6 +66,8 @@ pub struct Run {
     /// The Wallpaper Engine window a recording has open (its program and title), so a shutdown
     /// can close it.
     pub window: Option<(PathBuf, String)>,
+    /// When that window was ordered, for as long as it may still be on its way.
+    window_ordered: Option<Instant>,
 }
 
 impl Run {
@@ -543,8 +545,18 @@ fn publish_if_active(state: &AppState, partial: &Path, target: &Path) -> io::Res
     move_no_replace(partial, target)
 }
 
-pub fn wait_for_export_cleanup(state: &AppState) {
-    let active_deadline = Instant::now() + Duration::from_secs(5);
+/// For shutdown: stops the export, then closes its Wallpaper Engine window, which must not
+/// outlive Claws, while its unfinished file is removed. `limit` is for the export to end.
+pub fn settle_for_shutdown(state: &AppState, limit: Duration) {
+    stop_for_shutdown(state);
+    std::thread::scope(|scope| {
+        scope.spawn(|| close_recording_window(state));
+        wait_for_export_cleanup(state, limit);
+    });
+}
+
+fn wait_for_export_cleanup(state: &AppState, limit: Duration) {
+    let active_deadline = Instant::now() + limit;
     while state.workshop.lock().unwrap().active && Instant::now() < active_deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -580,6 +592,7 @@ fn start_recording_window(
     let mut current = run.lock().unwrap();
     if current.cancelled || shutting_down.load(Ordering::SeqCst) { return Ok(false); }
     current.window = Some((engine.to_path_buf(), title.to_owned()));
+    current.window_ordered = Some(Instant::now());
     if let Err(error) = launch() {
         current.window = None;
         return Err(error);
@@ -587,7 +600,7 @@ fn start_recording_window(
     Ok(true)
 }
 
-pub fn stop_for_shutdown(state: &AppState) {
+fn stop_for_shutdown(state: &AppState) {
     state.workshop.lock().unwrap().stop();
 }
 
@@ -1195,11 +1208,19 @@ fn recording_note(repeated: f64, motion_inconclusive: bool) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
-/// For shutdown: closes the Wallpaper Engine window a recording has open, if there is one.
-pub fn close_recording_window(state: &AppState) {
-    let window = state.workshop.lock().unwrap().window.clone();
-    if let Some((engine, title)) = window {
-        if workshop_record::close_window(&engine, &title, Duration::from_secs(15)) {
+/// For shutdown: closes the Wallpaper Engine window a recording has open, if there is one. A
+/// window that was only just ordered is waited for, unless the export closes it itself.
+fn close_recording_window(state: &AppState) {
+    let window = || state.workshop.lock().unwrap().window.clone();
+    let on_its_way = || {
+        let run = state.workshop.lock().unwrap();
+        run.window.is_some() && run.window_ordered.is_some_and(|ordered| ordered.elapsed() < workshop_record::WINDOW_WAIT)
+    };
+    if let Some((engine, title)) = window() {
+        while on_its_way() && !workshop_record::window_is_open(&engine, &title) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if window().is_some() && workshop_record::close_window(&engine, &title, Duration::ZERO) {
             let mut current = state.workshop.lock().unwrap();
             if current.window.as_ref().is_some_and(|entry| entry.0 == engine && entry.1 == title) {
                 current.window = None;
@@ -1927,7 +1948,7 @@ mod tests {
         stop_for_shutdown(&state);
         assert_eq!(publish_if_active(&state, &partial, &target).unwrap_err().kind(), io::ErrorKind::Interrupted);
         drop(guard);
-        wait_for_export_cleanup(&state);
+        wait_for_export_cleanup(&state, Duration::from_secs(5));
         assert!(!partial.exists() && !target.exists());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1950,7 +1971,7 @@ mod tests {
         drop(guard);
         assert_eq!(state.workshop.lock().unwrap().partial.as_deref(), Some(partial.as_path()));
         drop(held);
-        wait_for_export_cleanup(&state);
+        wait_for_export_cleanup(&state, Duration::from_secs(5));
         assert!(!partial.exists());
         assert!(state.workshop.lock().unwrap().partial.is_none());
         let _ = fs::remove_dir_all(dir);
@@ -1972,12 +1993,49 @@ mod tests {
             run.partial = Some(partial.clone());
         }
         let started = Instant::now();
-        wait_for_export_cleanup(&state);
+        wait_for_export_cleanup(&state, Duration::from_secs(1));
         let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_secs(5), "waited {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(8), "timed out too late: {elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(1), "waited {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "timed out too late: {elapsed:?}");
         assert!(!partial.exists());
         assert!(state.workshop.lock().unwrap().partial.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quitting_stops_waiting_for_a_recording_window_the_export_closed_or_that_never_came() {
+        use tauri::Manager;
+        let dir = crate::download_tests::temp_dir("quit-window");
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let writer = crate::downloader::start_queue_writer(app.handle());
+        app.manage(AppState::new(dir.clone(), Default::default(), Vec::new(), Vec::new(), writer, false));
+        let state = app.state::<AppState>();
+        let engine = Path::new(r"C:\no such folder\wallpaper64.exe");
+        let open = |title: &str| assert!(start_recording_window(&state.workshop, &std::sync::atomic::AtomicBool::new(false), engine, title, || Ok(())).unwrap());
+
+        // Ordered just now, and closed by the export's own guard a moment later.
+        open("claws-test-closed-by-export");
+        let handle = app.handle().clone();
+        let export = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            handle.state::<AppState>().workshop.lock().unwrap().window = None;
+        });
+        let started = Instant::now();
+        close_recording_window(&state);
+        assert!(started.elapsed() >= Duration::from_millis(250), "gave up on a window still on its way");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        export.join().unwrap();
+
+        // Left behind by an earlier export: nothing is on its way any more.
+        {
+            let mut run = state.workshop.lock().unwrap();
+            run.window = Some((engine.to_path_buf(), "claws-test-stale".into()));
+            run.window_ordered = None;
+        }
+        let started = Instant::now();
+        close_recording_window(&state);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(state.workshop.lock().unwrap().window.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 

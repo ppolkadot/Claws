@@ -39,7 +39,7 @@ pub const MAX_LENGTH: u32 = 600;
 pub const PRE_ROLL: u32 = 2;
 pub const PRE_ROLL_LARGE: u32 = 4;
 const LARGE_PACKAGE_BYTES: u64 = 500 * 1024 * 1024;
-const WINDOW_WAIT: Duration = Duration::from_secs(15);
+pub(crate) const WINDOW_WAIT: Duration = Duration::from_secs(15);
 /// What the interface tells the user when a size cannot be had on this display.
 pub const NEEDS_BIGGER_DISPLAY: &str = "4K needs a display set to 3840×2160 or larger, such as a 4K monitor or NVIDIA DSR / AMD VSR";
 pub const FROZEN: &str = "The recording didn't change; Wallpaper Engine may have paused. Keep its window visible and try again.";
@@ -392,6 +392,11 @@ fn find_with_grace<T>(grace: Duration, mut find: impl FnMut() -> Option<T>, elap
         if elapsed() >= grace { return None; }
         sleep();
     }
+}
+
+/// Whether the window with this title is there.
+pub fn window_is_open(engine: &Path, title: &str) -> bool {
+    win_window::find_window(title, engine).is_some()
 }
 
 /// Closes the window with this title, the way Wallpaper Engine documents (`closeWallpaper`) and

@@ -239,17 +239,33 @@ impl QueueWriter {
         Ok(())
     }
 
-    /// Saves anything pending, then ends the thread.
-    pub fn stop(&self) {
+    /// Saves anything pending, then ends the thread. Whether it ended within `limit`: a save
+    /// to a disk that does not answer cannot be interrupted. It is then left to end by itself
+    /// or with the process; the queue file is replaced whole or not at all either way.
+    pub fn stop_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
         {
             let mut p = self.shared.progress.lock().unwrap();
             p.stopped = true;
             p.urgent = true;
             self.shared.changed.notify_all();
         }
-        if let Some(thread) = self.thread.lock().unwrap().take() {
+        let mut thread = self.thread.lock().unwrap();
+        while thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn stop(&self) {
+        assert!(self.stop_within(Duration::from_secs(20)), "the queue writer did not end");
     }
 
     #[cfg(test)]

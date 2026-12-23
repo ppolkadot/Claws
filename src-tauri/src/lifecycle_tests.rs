@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::Manager;
 
 use crate::download_tests::{fixture_tool, temp_dir};
-use crate::downloader::{self, DownloadOptions, EnqueueItem, Job, JobStatus};
+use crate::downloader::{self, DownloadOptions, EnqueueItem, Job, JobStatus, Quit};
 #[cfg(windows)]
 use crate::owned_process::tests::{Sentinel, Watched};
 use crate::settings::Settings;
@@ -394,6 +394,10 @@ impl TestApp {
     }
 
     pub fn with_data(dir: PathBuf, out: PathBuf, queue: Vec<Job>) -> Self {
+        Self::with_writer(dir, out, queue, downloader::start_queue_writer)
+    }
+
+    fn with_writer(dir: PathBuf, out: PathBuf, queue: Vec<Job>, start: impl FnOnce(&AppHandle) -> crate::queue_writer::QueueWriter) -> Self {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
@@ -405,7 +409,7 @@ impl TestApp {
         let mut notices = Vec::new();
         let history = crate::store::load_or_recover(&dir.join("history.json"), "library", &mut notices);
         let cleanup = crate::store::load_or_recover(&dir.join("cleanup.json"), "cleanup list", &mut notices);
-        let writer = downloader::start_queue_writer(app.handle());
+        let writer = start(app.handle());
         let free: Arc<Mutex<VecDeque<u64>>> = Arc::new(Mutex::new(VecDeque::from([u64::MAX / 4])));
         let mut state = AppState::new(dir.clone(), settings, history, cleanup, writer, false);
         let readings = free.clone();
@@ -442,8 +446,12 @@ impl TestApp {
     }
 
     pub fn restart_after(self, change: impl FnOnce(&Path)) -> Self {
+        self.restart_with(downloader::QUIT, change)
+    }
+
+    fn restart_with(self, quit: Quit, change: impl FnOnce(&Path)) -> Self {
         let (dir, out) = (self.dir.clone(), self.out.clone());
-        downloader::shutdown(self.handle());
+        downloader::shutdown_with(self.handle(), quit);
         std::mem::forget(self); // its folder is reused, so Drop must not remove it
         change(&dir);
         let mut notices = Vec::new();
@@ -2173,4 +2181,142 @@ fn quitting_waits_for_a_settings_save_that_has_begun() {
     assert!(!quit.is_finished(), "Claws quit before the save finished");
     drop(save);
     quit.join().unwrap();
+}
+
+/// The real order of quitting with short waits.
+const QUICK: Quit = Quit {
+    settle: Duration::from_millis(500),
+    check: Duration::from_millis(400),
+    save: Duration::from_millis(500),
+    clean: Duration::from_millis(400),
+    last_save: Duration::from_millis(300),
+    total: Duration::from_millis(3000),
+    ..downloader::QUIT
+};
+
+fn time_to_quit(t: &TestApp, quit: Quit) -> Duration {
+    let started = Instant::now();
+    downloader::shutdown_with(t.handle(), quit);
+    started.elapsed()
+}
+
+/// A drive that stopped answering: long past every wait in `QUICK`.
+const DEAD_DRIVE: Duration = Duration::from_secs(5);
+
+#[test]
+fn quitting_does_not_wait_for_a_queue_save_that_never_ends() {
+    let dir = temp_dir("quit-writer");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let t = TestApp::with_writer(dir.clone(), dir.join("out"), Vec::new(), |_| {
+        crate::queue_writer::QueueWriter::start(
+            Box::new(move || {
+                let _ = released.recv_timeout(DEAD_DRIVE);
+                Err("the drive does not answer".into())
+            }),
+            Box::new(|_| {}),
+        )
+    });
+    let took = time_to_quit(&t, QUICK);
+    drop(release);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+fn a_stuck_worker_and_a_stuck_export_are_waited_for_together() {
+    let t = settings_app("quit-overlap");
+    t.state().workers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    t.state().workshop.lock().unwrap().active = true;
+    let took = time_to_quit(&t, Quit { settle: Duration::from_millis(1500), ..QUICK });
+    t.state().workers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    t.state().workshop.lock().unwrap().active = false;
+    assert!(took >= Duration::from_millis(1500) && took < Duration::from_millis(2700), "{took:?}");
+}
+
+#[test]
+fn quitting_ends_at_its_limit_whatever_is_stuck() {
+    let t = settings_app("quit-limit");
+    let app = t.handle().clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let _running = state.running.lock().unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(DEAD_DRIVE);
+    });
+    holding.recv().unwrap();
+    let took = time_to_quit(&t, Quit { total: Duration::from_millis(800), ..QUICK });
+    assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(2), "{took:?}");
+    holder.join().unwrap();
+}
+
+#[test]
+fn files_whose_drive_does_not_answer_are_kept_and_the_queue_is_saved() {
+    let Some(t) = TestApp::new("quit-check") else { return };
+    let (id, workspace) = downloader::tests::unsettled_cancel(&t, "deadcheck");
+    let quit = Quit {
+        can_discard: |_| {
+            std::thread::sleep(DEAD_DRIVE);
+            true
+        },
+        ..QUICK
+    };
+    let started = Instant::now();
+    let t = t.restart_with(quit, |dir| {
+        assert!(started.elapsed() < DEAD_DRIVE, "{:?}", started.elapsed());
+        let saved = crate::queue_writer::load(&dir.join("queue.json"), &mut Vec::new()).unwrap();
+        let job = saved.iter().find(|job| job.id == id).expect("the job is kept");
+        assert!(!job.cancel_requested && job.status == JobStatus::Paused, "a later start would delete what could not be checked");
+    });
+    assert!(workspace.join(crate::download_files::MARKER).is_file());
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+}
+
+#[test]
+fn a_deletion_that_does_not_end_is_finished_at_the_next_start() {
+    let Some(t) = TestApp::new("quit-clean") else { return };
+    let (id, workspace) = downloader::tests::unsettled_cancel(&t, "deadclean");
+    let quit = Quit {
+        discard: |_, _| {
+            std::thread::sleep(DEAD_DRIVE);
+            false
+        },
+        ..QUICK
+    };
+    let started = Instant::now();
+    let _t = t.restart_with(quit, |dir| {
+        assert!(started.elapsed() < DEAD_DRIVE, "{:?}", started.elapsed());
+        assert!(workspace.exists());
+        let recorded = std::fs::read_to_string(dir.join("cleanup.json")).unwrap();
+        assert!(recorded.contains(&id), "{recorded}");
+        // The queue no longer brings the job back.
+        assert!(!std::fs::read_to_string(dir.join("queue.json")).unwrap().contains(&id));
+    });
+    wait_until("the recorded deletion", || !workspace.exists());
+}
+
+#[test]
+fn a_cancel_never_settled_before_the_end_keeps_files_that_were_being_moved() {
+    use crate::download_files::{verify, write_manifest, MoveState, Publication, WorkspaceRef};
+    let Some(t) = TestApp::new("quit-moving") else { return };
+    let (id, workspace) = published_but_not_recorded(&t, "moving");
+    t.unblock("history.json");
+    let mut manifest = verify(&WorkspaceRef { schema_version: 1, path: workspace.clone(), attempt: 0 }, &id).unwrap();
+    manifest.state = Publication::Publishing;
+    manifest.moves.iter_mut().for_each(|m| m.state = MoveState::Moving);
+    write_manifest(&manifest).unwrap();
+    // What is on disk when Claws ends before it could settle the cancel.
+    {
+        let state = t.state();
+        let mut jobs = state.jobs.lock().unwrap();
+        let job = jobs.iter_mut().find(|j| j.id == id).unwrap();
+        job.status = JobStatus::Processing;
+        job.cancel_requested = true;
+    }
+    let t = t.restart();
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+    assert!(workspace.join(crate::download_files::MARKER).is_file(), "the record of the move was deleted");
+    downloader::resume(t.handle(), &id);
+    t.wait_job(&id, |j| j.status == JobStatus::Completed, "the completion");
+    assert_eq!(library_entries(&t, &id), 1);
+    assert_eq!(t.starts().len(), 1, "the download ran again");
 }

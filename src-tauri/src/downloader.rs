@@ -389,9 +389,13 @@ fn queue_save_error(detail: impl std::fmt::Display) -> AppError {
 /// its files are deleted, a completion before its recovery record goes, and shutdown.
 /// The caller must not go on with what depends on it when this fails. Blocking.
 pub fn flush_queue(app: &AppHandle) -> Result<()> {
+    flush_queue_within(app, FLUSH_TIMEOUT)
+}
+
+fn flush_queue_within(app: &AppHandle, limit: Duration) -> Result<()> {
     let state = app.state::<AppState>();
     let revision = state.queue_revision.fetch_add(1, Ordering::SeqCst) + 1;
-    state.queue_writer.flush(revision, FLUSH_TIMEOUT).map_err(queue_save_error)
+    state.queue_writer.flush(revision, limit).map_err(queue_save_error)
 }
 
 async fn flush_queue_async(app: &AppHandle) -> Result<()> {
@@ -451,6 +455,14 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     for job in &mut saved {
         // Committed publication wins over late cancellation, even after Library failure.
         let manifest = job.workspace.as_ref().and_then(|w| download_files::verify(w, &job.id).ok());
+        // A cancel Claws ended without settling, while files were being moved: some may be in
+        // the output folder already, and only the marker knows which. The job stays, as it
+        // does when quitting settles it.
+        if manifest.as_ref().is_some_and(|m| m.state == Publication::Publishing)
+            && !matches!(job.status, JobStatus::Completed | JobStatus::Cancelled)
+        {
+            job.cancel_requested = false;
+        }
         if let Some(manifest) = manifest.filter(|m| m.state == Publication::Published) {
             job.cancel_requested = false;
             // Identity verification can hash gigabytes on FAT/exFAT. Load a safe
@@ -1135,13 +1147,81 @@ fn shutdown_can_discard(item: &PendingCleanup) -> bool {
     }
 }
 
-/// Called once as the app exits. Raises `shutting_down` (nothing new can start), kills
-/// every download and lookup tree, waits for the workers to settle, then fixes up what
-/// they did not and saves the queue, so jobs come back paused.
-pub fn shutdown(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    state.shutting_down.store(true, Ordering::SeqCst);
+/// How long quitting waits for each part, and its two calls into the download drive, which
+/// may never return on a drive that stopped answering.
+#[derive(Clone, Copy)]
+pub(crate) struct Quit {
+    /// For workers, a settings save and a wallpaper export to end, all at the same time.
+    pub settle: Duration,
+    /// For the check that cancelled downloads' files may go; what is not known by then stays.
+    pub check: Duration,
+    /// For the settled queue to reach the disk.
+    pub save: Duration,
+    /// For deleting cancelled downloads' files; the next start deletes the rest.
+    pub clean: Duration,
+    /// For the last save and the queue writer to end.
+    pub last_save: Duration,
+    /// For everything together. Longest when Wallpaper Engine was only just asked to open a
+    /// recording window, which has to appear before it can be closed.
+    pub total: Duration,
+    pub can_discard: fn(&PendingCleanup) -> bool,
+    pub discard: fn(&AppHandle, PendingCleanup) -> bool,
+}
 
+pub(crate) const QUIT: Quit = Quit {
+    settle: Duration::from_secs(5),
+    check: Duration::from_secs(2),
+    save: FLUSH_TIMEOUT,
+    clean: Duration::from_secs(3),
+    last_save: Duration::from_secs(3),
+    total: Duration::from_secs(20),
+    can_discard: shutdown_can_discard,
+    discard: cleanup_now,
+};
+
+/// Starts `work` on a thread of its own, so its caller can stop waiting for it: a call into
+/// a drive that does not answer cannot be interrupted. A thread nobody waits for any more
+/// ends with the process, so `work` must be safe to stop at any point.
+fn begin<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::sync::mpsc::Receiver<T> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = answer.send(work());
+    });
+    answered
+}
+
+/// What `begin` started has answered by `deadline`, or `None`.
+fn answer_by<T>(answered: &std::sync::mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
+    answered.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+}
+
+/// Called once as the app exits, on the main thread. Raises `shutting_down` (nothing new can
+/// start), then settles the downloads and the wallpaper export side by side, waiting for both
+/// no longer than `Quit::total`. Ending there is as safe as a crash: JSON files are replaced
+/// whole, nothing is deleted before it is recorded, and a move is recorded before it is made.
+pub fn shutdown(app: &AppHandle) {
+    shutdown_with(app, QUIT);
+}
+
+pub(crate) fn shutdown_with(app: &AppHandle, quit: Quit) {
+    let deadline = Instant::now() + quit.total;
+    app.state::<AppState>().shutting_down.store(true, Ordering::SeqCst);
+    let (downloads, export) = (app.clone(), app.clone());
+    let parts = [
+        ("downloads", begin(move || settle_downloads(&downloads, quit))),
+        ("wallpaper export", begin(move || crate::workshop::settle_for_shutdown(&export.state::<AppState>(), quit.settle))),
+    ];
+    for (what, settled) in parts {
+        if answer_by(&settled, deadline).is_none() {
+            eprintln!("Claws closed without waiting any longer for its {what} to stop.");
+        }
+    }
+}
+
+/// Kills every download and lookup tree, waits for the workers to settle, then fixes up what
+/// they did not and saves the queue, so jobs come back paused.
+fn settle_downloads(app: &AppHandle, quit: Quit) {
+    let state = app.state::<AppState>();
     type Stopping = (String, Intent, Vec<String>, Option<WorkspaceRef>);
     let stopping: Vec<Stopping> = {
         let mut running = state.running.lock().unwrap();
@@ -1157,14 +1237,10 @@ pub fn shutdown(app: &AppHandle) {
             .collect()
     };
     state.probes.lock().unwrap().values().for_each(ProcessTree::terminate);
-    crate::workshop::stop_for_shutdown(&state);
-    // A recording's Wallpaper Engine window must not outlive Claws.
-    crate::workshop::close_recording_window(&state);
-    crate::workshop::wait_for_export_cleanup(&state);
 
     // Bounded: a worker stuck behind a tool install cannot finish; the fix-up covers it.
     // A settings save already begun is let through; its file is replaced whole or not at all.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + quit.settle;
     let busy = || state.workers.load(Ordering::SeqCst) > 0 || state.settings_saves.load(Ordering::SeqCst) > 0;
     while busy() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
@@ -1182,25 +1258,32 @@ pub fn shutdown(app: &AppHandle) {
     };
     // Check markers without holding queue locks. If a worker timed out, the marker could
     // still change, so only finish() owns that operation's cancellation and cleanup.
-    let mut discard = HashMap::new();
-    let mut removed = Vec::new();
+    let mut checks = Vec::new();
     if workers_settled {
         for (id, intent, legacy, workspace) in stopping {
             if intent != Intent::Cancel {
                 continue;
             }
-            match jobs_after_stop.get(&id) {
-                Some((_, true, item)) if shutdown_can_discard(item) => {
-                    discard.insert(id, item.clone());
-                }
-                None => {
-                    let item = PendingCleanup { job_id: id, workspace, legacy };
-                    if shutdown_can_discard(&item) {
-                        removed.push(item);
-                    }
-                }
-                _ => {}
+            let (item, queued) = match jobs_after_stop.get(&id) {
+                Some((_, true, item)) => (item.clone(), true),
+                Some(_) => continue,
+                None => (PendingCleanup { job_id: id, workspace, legacy }, false),
+            };
+            let checked = item.clone();
+            checks.push((item, queued, begin(move || (quit.can_discard)(&checked))));
+        }
+    }
+    let mut discard = HashMap::new();
+    let mut removed = Vec::new();
+    let check_deadline = Instant::now() + quit.check;
+    for (item, queued, allowed) in checks {
+        // No answer is not a yes: the files stay, for the job or for the user.
+        match answer_by(&allowed, check_deadline) {
+            Some(true) if queued => {
+                discard.insert(item.job_id.clone(), item);
             }
+            Some(true) => removed.push(item),
+            _ => {}
         }
     }
     let mut leftovers = Vec::new();
@@ -1238,7 +1321,7 @@ pub fn shutdown(app: &AppHandle) {
     // The cancellations are saved before anything is deleted, so no deleted file can
     // belong to a job that comes back paused. If that save fails, nothing is deleted.
     let mut leftovers: Vec<PendingCleanup> = leftovers.into_iter().filter(|l| !l.is_empty()).collect();
-    match flush_queue(app) {
+    match flush_queue_within(app, quit.save) {
         Ok(()) => leftovers.retain(|item| match register_cleanup(app, item) {
             Ok(()) => true,
             Err(e) => {
@@ -1254,15 +1337,24 @@ pub fn shutdown(app: &AppHandle) {
     if !leftovers.is_empty() {
         // Give Windows a moment to release the killed processes' handles.
         std::thread::sleep(Duration::from_millis(300));
-        for item in leftovers {
-            cleanup_now(app, item);
+        let handle = app.clone();
+        let deleted = begin(move || {
+            for item in leftovers {
+                (quit.discard)(&handle, item);
+            }
+        });
+        if answer_by(&deleted, Instant::now() + quit.clean).is_none() {
+            eprintln!("The unfinished files of cancelled downloads will be deleted the next time Claws starts.");
         }
     }
+    let last = Instant::now() + quit.last_save;
     // Reported, never assumed: the writer stopping does not mean the last state is saved.
-    if let Err(e) = flush_queue(app) {
+    if let Err(e) = flush_queue_within(app, quit.last_save) {
         eprintln!("{e} Downloads may come back as they were before the last change.");
     }
-    state.queue_writer.stop();
+    if !state.queue_writer.stop_within(last.saturating_duration_since(Instant::now())) {
+        eprintln!("Claws closed while its download queue was still being saved.");
+    }
 }
 
 fn build_args(
@@ -2264,7 +2356,7 @@ pub(crate) fn remove_partials_now(files: &[String]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn runtime_hotfix_published_before_quit(
@@ -2286,6 +2378,24 @@ mod tests {
         });
         update_job(app, &id, |job| job.cancel_requested = cancel_requested);
         Some((t, id, workspace))
+    }
+
+    /// A cancelled download with files, whose worker ended without settling the cancel.
+    pub(crate) fn unsettled_cancel(t: &crate::lifecycle_tests::TestApp, name: &str) -> (String, std::path::PathBuf) {
+        let id = t.enqueue(&format!("https://fixture.invalid/hang/{name}"));
+        t.wait_job(&id, |job| job.downloaded_bytes.is_some(), "the download");
+        pause(t.handle(), &id);
+        crate::lifecycle_tests::wait_until("the worker to end", || t.state().workers.load(Ordering::SeqCst) == 0);
+        let job = update_job(t.handle(), &id, |job| {
+            job.status = JobStatus::Downloading;
+            job.cancel_requested = true;
+        })
+        .unwrap();
+        let workspace = job.workspace.clone().unwrap();
+        t.state().running.lock().unwrap().insert(id.clone(), Running {
+            process: None, intent: Intent::Cancel, cleanup: Vec::new(), workspace: Some(workspace.clone()),
+        });
+        (id, workspace.path)
     }
 
     #[test]
