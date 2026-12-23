@@ -2100,7 +2100,7 @@ fn refused_settings_are_reported_without_waiting_for_other_saves() {
 }
 
 #[test]
-fn overlapping_settings_writers_lose_nothing_and_disk_matches_memory() {
+fn overlapping_settings_saves_keep_the_measured_speed_and_leave_disk_as_memory() {
     let t = settings_app("settings-overlap");
     let slow = SlowStore::hold(&t.dir);
     on_one_thread(async {
@@ -2119,6 +2119,8 @@ fn overlapping_settings_writers_lose_nothing_and_disk_matches_memory() {
     });
     let current = t.state().settings.lock().unwrap().clone();
     assert_eq!(current.workshop_speeds.get("mp4-1080"), Some(&2.5), "a save brought back the older speeds");
+    // Each save is the whole form, so the last one stands as a whole.
+    assert!(["light", "dark"].contains(&current.theme.as_str()), "{}", current.theme);
     assert_eq!(serde_json::to_value(saved_settings(&t)).unwrap(), serde_json::to_value(&current).unwrap());
 }
 
@@ -2159,7 +2161,8 @@ fn quitting_waits_for_a_settings_save_that_has_begun() {
     let slow = SlowStore::hold(&t.dir);
     let (app, next) = (t.handle().clone(), with_theme(&t, "dark"));
     let save = tauri::async_runtime::spawn(async move { crate::commands::persist_settings(&app, next).await.map(|_| ()) });
-    std::thread::sleep(Duration::from_millis(100));
+    let count = |t: &TestApp| t.state().settings_saves.load(std::sync::atomic::Ordering::SeqCst);
+    wait_until("the save to begin", || count(&t) > 0);
     let app = t.handle().clone();
     let quit = std::thread::spawn(move || {
         downloader::shutdown(&app);
@@ -2177,6 +2180,7 @@ fn quitting_waits_for_a_settings_save_that_has_begun() {
     let save = crate::commands::SettingsSave::begin(t.handle());
     let app = t.handle().clone();
     let quit = std::thread::spawn(move || downloader::shutdown(&app));
+    wait_until("the quit to begin", || t.state().shutting_down.load(std::sync::atomic::Ordering::SeqCst));
     std::thread::sleep(Duration::from_millis(400));
     assert!(!quit.is_finished(), "Claws quit before the save finished");
     drop(save);
@@ -2319,6 +2323,50 @@ fn a_cancel_never_settled_before_the_end_keeps_files_that_were_being_moved() {
     t.wait_job(&id, |j| j.status == JobStatus::Completed, "the completion");
     assert_eq!(library_entries(&t, &id), 1);
     assert_eq!(t.starts().len(), 1, "the download ran again");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cancel_never_settled_before_the_end_keeps_files_whose_marker_cannot_be_read() {
+    use crate::download_files::{verify, write_manifest, MoveState, Publication, WorkspaceRef, MARKER};
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(t) = TestApp::new("quit-unreadable") else { return };
+    let mut jobs = Vec::new();
+    for (name, state) in [("moving", Publication::Publishing), ("moved", Publication::Published)] {
+        let (id, workspace) = published_but_not_recorded(&t, name);
+        t.unblock("history.json");
+        if state == Publication::Publishing {
+            let mut manifest = verify(&WorkspaceRef { schema_version: 1, path: workspace.clone(), attempt: 0 }, &id).unwrap();
+            manifest.state = state;
+            manifest.moves.iter_mut().for_each(|m| m.state = MoveState::Moving);
+            write_manifest(&manifest).unwrap();
+        }
+        let state = t.state();
+        let mut queue = state.jobs.lock().unwrap();
+        let job = queue.iter_mut().find(|j| j.id == id).unwrap();
+        job.status = JobStatus::Processing;
+        job.cancel_requested = true;
+        jobs.push((id, workspace.join(MARKER)));
+    }
+    // The drive is not ready for the next start, and is for the one after.
+    let mut held = Vec::new();
+    let t = t.restart_after(|_| {
+        held.extend(jobs.iter().map(|(_, marker)| std::fs::OpenOptions::new().read(true).share_mode(0).open(marker).unwrap()));
+    });
+    for (id, _) in &jobs {
+        assert_eq!(t.job(id).map(|job| job.status), Some(JobStatus::Paused));
+    }
+    drop(held);
+    // This start finds the markers again and completes the published download by itself.
+    let t = t.restart_after(|_| assert!(jobs.iter().all(|(_, marker)| marker.is_file()), "the record of a move was deleted"));
+    for (id, _) in &jobs {
+        if t.job(id).unwrap().status == JobStatus::Paused {
+            downloader::resume(t.handle(), id);
+        }
+        t.wait_job(id, |j| j.status == JobStatus::Completed, "the completion");
+        assert_eq!(library_entries(&t, id), 1);
+    }
+    assert_eq!(t.starts().len(), jobs.len(), "a download ran again");
 }
 
 #[test]

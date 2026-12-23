@@ -455,10 +455,12 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     for job in &mut saved {
         // Committed publication wins over late cancellation, even after Library failure.
         let manifest = job.workspace.as_ref().and_then(|w| download_files::verify(w, &job.id).ok());
-        // A cancel Claws ended without settling, while files were being moved: some may be in
-        // the output folder already, and only the marker knows which. The job stays, as it
-        // does when quitting settles it.
-        if manifest.as_ref().is_some_and(|m| m.state == Publication::Publishing)
+        // A cancel Claws ended without settling. Its files may only go if the marker proves
+        // that none was being moved: otherwise some may be in the output folder already, and
+        // only the marker knows which. If it says so, or cannot be read just now, the job
+        // stays, as it does when quitting settles it.
+        if job.workspace.is_some()
+            && !manifest.as_ref().is_some_and(nothing_moved)
             && !matches!(job.status, JobStatus::Completed | JobStatus::Cancelled)
         {
             job.cancel_requested = false;
@@ -1138,11 +1140,15 @@ pub fn clear_finished(app: &AppHandle) {
     persist_queue(app);
 }
 
+/// Whether all of a download's files are still in its work folder.
+fn nothing_moved(manifest: &download_files::Manifest) -> bool {
+    matches!(manifest.state, Publication::Active | Publication::Ready)
+}
+
 /// Unknown, publishing and published workspaces must be left for recovery.
 fn shutdown_can_discard(item: &PendingCleanup) -> bool {
     match &item.workspace {
-        Some(workspace) => download_files::verify(workspace, &item.job_id)
-            .is_ok_and(|manifest| matches!(manifest.state, Publication::Active | Publication::Ready)),
+        Some(workspace) => download_files::verify(workspace, &item.job_id).is_ok_and(|manifest| nothing_moved(&manifest)),
         None => !item.legacy.is_empty(),
     }
 }

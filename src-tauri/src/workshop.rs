@@ -2003,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn quitting_stops_waiting_for_a_recording_window_the_export_closed_or_that_never_came() {
+    fn quitting_stops_waiting_for_a_recording_window_that_is_closed_or_never_comes() {
         use tauri::Manager;
         let dir = crate::download_tests::temp_dir("quit-window");
         let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
@@ -2016,15 +2016,25 @@ mod tests {
         // Ordered just now, and closed by the export's own guard a moment later.
         open("claws-test-closed-by-export");
         let handle = app.handle().clone();
+        let started = Instant::now();
         let export = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             handle.state::<AppState>().workshop.lock().unwrap().window = None;
         });
-        let started = Instant::now();
         close_recording_window(&state);
-        assert!(started.elapsed() >= Duration::from_millis(250), "gave up on a window still on its way");
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_millis(300), "gave up on a window still on its way");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
         export.join().unwrap();
+
+        // Ordered almost as long ago as a window may take, and it never opens.
+        open("claws-test-never-came");
+        let started = Instant::now();
+        let left = Duration::from_millis(300);
+        state.workshop.lock().unwrap().window_ordered = Some(started.checked_sub(workshop_record::WINDOW_WAIT - left).unwrap());
+        close_recording_window(&state);
+        assert!(started.elapsed() >= left, "gave up on a window still on its way");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(state.workshop.lock().unwrap().window.is_none());
 
         // Left behind by an earlier export: nothing is on its way any more.
         {

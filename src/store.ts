@@ -332,9 +332,18 @@ class Store {
   }
 
   /** Adds downloads to the queue, in call order, once any settings edit made before is saved:
-   *  the backend saves settings off its main thread, so it no longer orders the two itself. */
+   *  the backend saves settings off its main thread, so it no longer orders the two itself.
+   *  If that save does not end (a drive that does not answer), nothing is added. */
   async enqueue(items: EnqueueItem[], options: DownloadOptions, source: string | null): Promise<JobsAdded<Job>> {
-    await this.flushSettings();
+    let timer: number | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error("Claws is still saving your settings, so nothing was added. Try again in a moment.")), 10_000);
+    });
+    try {
+      await Promise.race([this.flushSettings(), late]);
+    } finally {
+      window.clearTimeout(timer);
+    }
     return api.enqueue(items, options, source);
   }
 

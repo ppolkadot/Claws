@@ -53,6 +53,24 @@ test("a refused settings save does not hold back the download", async () => {
   assert.equal(reported, "The cookies file does not exist.");
 });
 
+test("a settings save that does not end refuses the download instead of holding it forever", async () => {
+  calls.length = 0;
+  let saved;
+  answer = (command, args) =>
+    command === "save_settings" ? new Promise((resolve) => (saved = () => resolve({ settings: args.settings, warning: null }))) : Promise.resolve([]);
+  // The store's long waits, shortened.
+  window.setTimeout = (run, ms) => setTimeout(run, ms > 1000 ? 30 : ms);
+  store.updateSettings({ outputDir: "D:/Stuck" }, assert.fail);
+  const refused = await Promise.race([add("stuck").then(() => "added", String), new Promise((resolve) => setTimeout(resolve, 2000, "still waiting"))]);
+  window.setTimeout = setTimeout;
+  saved();
+  await pause();
+  assert.match(refused, /still saving your settings/);
+  assert.deepEqual(calls, ["save_settings"], "a refused download was added later");
+  await add("again");
+  assert.deepEqual(calls, ["save_settings", "enqueue again"]);
+});
+
 test("a download with no settings edit waiting saves nothing", async () => {
   calls.length = 0;
   answer = async () => [];
