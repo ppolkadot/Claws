@@ -2207,6 +2207,15 @@ const QUICK: Quit = Quit {
     ..downloader::QUIT
 };
 
+/// Short waits for everything but the saves, for tests in which these must succeed. All tests
+/// share the store's write lock, and some of them hold it for longer than `QUICK` waits.
+const QUICK_BUT_SAVED: Quit = Quit {
+    save: downloader::QUIT.save,
+    last_save: downloader::QUIT.last_save,
+    total: downloader::QUIT.total,
+    ..QUICK
+};
+
 fn time_to_quit(t: &TestApp, quit: Quit) -> Duration {
     let started = Instant::now();
     downloader::shutdown_with(t.handle(), quit);
@@ -2215,6 +2224,9 @@ fn time_to_quit(t: &TestApp, quit: Quit) -> Duration {
 
 /// A drive that stopped answering: long past every wait in `QUICK`.
 const DEAD_DRIVE: Duration = Duration::from_secs(5);
+
+/// The same for `QUICK_BUT_SAVED`. Nothing waits for it to end.
+const DEAD_FOR_GOOD: Duration = Duration::from_secs(60);
 
 #[test]
 fn quitting_does_not_wait_for_a_queue_save_that_never_ends() {
@@ -2268,14 +2280,14 @@ fn files_whose_drive_does_not_answer_are_kept_and_the_queue_is_saved() {
     let (id, workspace) = downloader::tests::unsettled_cancel(&t, "deadcheck");
     let quit = Quit {
         can_discard: |_| {
-            std::thread::sleep(DEAD_DRIVE);
+            std::thread::sleep(DEAD_FOR_GOOD);
             true
         },
-        ..QUICK
+        ..QUICK_BUT_SAVED
     };
     let started = Instant::now();
     let t = t.restart_with(quit, |dir| {
-        assert!(started.elapsed() < DEAD_DRIVE, "{:?}", started.elapsed());
+        assert!(started.elapsed() < DEAD_FOR_GOOD, "{:?}", started.elapsed());
         let saved = crate::queue_writer::load(&dir.join("queue.json"), &mut Vec::new()).unwrap();
         let job = saved.iter().find(|job| job.id == id).expect("the job is kept");
         assert!(!job.cancel_requested && job.status == JobStatus::Paused, "a later start would delete what could not be checked");
@@ -2290,14 +2302,14 @@ fn a_deletion_that_does_not_end_is_finished_at_the_next_start() {
     let (id, workspace) = downloader::tests::unsettled_cancel(&t, "deadclean");
     let quit = Quit {
         discard: |_, _| {
-            std::thread::sleep(DEAD_DRIVE);
+            std::thread::sleep(DEAD_FOR_GOOD);
             false
         },
-        ..QUICK
+        ..QUICK_BUT_SAVED
     };
     let started = Instant::now();
     let _t = t.restart_with(quit, |dir| {
-        assert!(started.elapsed() < DEAD_DRIVE, "{:?}", started.elapsed());
+        assert!(started.elapsed() < DEAD_FOR_GOOD, "{:?}", started.elapsed());
         assert!(workspace.exists());
         let recorded = std::fs::read_to_string(dir.join("cleanup.json")).unwrap();
         assert!(recorded.contains(&id), "{recorded}");
