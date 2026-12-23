@@ -251,12 +251,18 @@ impl Notes {
 static NOTES: Mutex<Notes> = Mutex::new(Notes { ready: false, held: Vec::new() });
 
 /// Reports a startup recovery problem: a toast once the window listens, always stderr.
-fn report(app: &AppHandle, message: String) {
+pub(crate) fn report(app: &AppHandle, message: String) {
     let now = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).submit(message.clone());
     match now {
         Some(message) => notify(app, message),
         None => eprintln!("{message}"),
     }
+}
+
+/// What is held, as no window listens in tests.
+#[cfg(test)]
+pub(crate) fn held_notices() -> Vec<String> {
+    NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).held.clone()
 }
 
 /// The window is listening: show what recovery found while it was starting.

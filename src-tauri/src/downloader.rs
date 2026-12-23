@@ -524,9 +524,6 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
             if let Some(job) = saved.iter().find(|job| job.id == item.job_id && job.status != JobStatus::Cancelled) {
                 item.workspace.take_if(|workspace| job.workspace.as_ref() == Some(workspace));
                 item.legacy.retain(|file| !job.partial_files.contains(file));
-                if let Partials::Left(files) = &mut item.partials {
-                    files.retain(|partial| item.legacy.iter().any(|file| partial.is_of(file)));
-                }
             }
             !item.is_empty()
         });
@@ -601,7 +598,7 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
                     } else {
                         // Removed from the UI while verification was pending.
                         let workspace = state.running.lock().unwrap().get(&id).and_then(|r| r.workspace.clone());
-                        cleanup.push(PendingCleanup::new(&id, workspace, Vec::new()));
+                        cleanup.push(PendingCleanup { job_id: id.clone(), workspace, legacy: Vec::new() });
                     }
                 }
             }
@@ -887,15 +884,11 @@ fn retry_once_recorded(app: &AppHandle, job: Job, press: uuid::Uuid) {
             }
             wanted
         };
-        if recorded.is_ok() && wanted {
-            persist_queue(&app);
-            pump(&app);
-        }
         match recorded {
             Err(e) if wanted => notify(&app, format!("{e} The download was not started again.")),
-            // The next start deletes them. Which ones is found out now, not then.
-            Ok(item) if item.partials == Partials::Untouched => {
-                let _ = look_up_partials(&app, &item);
+            Ok(()) if wanted => {
+                persist_queue(&app);
+                pump(&app);
             }
             _ => {}
         }
@@ -1119,8 +1112,9 @@ fn find_job(app: &AppHandle, id: &str) -> Option<Job> {
         .cloned()
 }
 
-/// Files a cancelled or removed job leaves behind: its work folder, and for downloads
-/// started before work folders existed, the exact partial files it reported.
+/// Files a cancelled or removed job leaves behind: its work folder, which is deleted, and for
+/// downloads started before work folders existed the names of the files it reported. Nothing is
+/// deleted for a name, whoever has it: the user is told about their partial files.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingCleanup {
@@ -1128,58 +1122,15 @@ pub struct PendingCleanup {
     pub workspace: Option<WorkspaceRef>,
     #[serde(default)]
     pub legacy: Vec<String>,
-    #[serde(default, skip_serializing_if = "Partials::is_unknown")]
-    pub partials: Partials,
-}
-
-/// What has become of the partial files of the reported files in `PendingCleanup::legacy`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum Partials {
-    /// Recorded by a version that deleted them by name and did not say how far it got. What has
-    /// such a name now may be another file, so it is left alone, and the record stays.
-    #[default]
-    Unknown,
-    /// None has been deleted, so what has such a name is still the download's.
-    Untouched,
-    /// These are left to delete, and nothing else.
-    Left(Vec<download_files::Partial>),
-}
-
-impl Partials {
-    fn is_unknown(&self) -> bool {
-        *self == Self::Unknown
-    }
 }
 
 impl PendingCleanup {
     fn of(job: &Job) -> Self {
-        Self::new(&job.id, job.workspace.clone(), job.partial_files.clone())
-    }
-
-    fn new(job_id: &str, workspace: Option<WorkspaceRef>, legacy: Vec<String>) -> Self {
-        let partials = if legacy.is_empty() { Partials::default() } else { Partials::Untouched };
-        Self { job_id: job_id.to_string(), workspace, legacy, partials }
-    }
-
-    /// Adds it to the list, and returns the record that it is in from then on. The partial files of
-    /// a job stay in one record, which knows what has become of them.
-    fn add_to(&self, pending: &mut Vec<PendingCleanup>) -> PendingCleanup {
-        let mut item = self.clone();
-        let known = |p: &&mut PendingCleanup| p.job_id == self.job_id && !self.legacy.is_empty() && self.legacy.iter().all(|file| p.legacy.contains(file));
-        if let Some(known) = pending.iter_mut().find(known) {
-            if known.workspace.is_none() {
-                known.workspace = item.workspace.take();
-            }
-            if item.workspace.is_none() || item.workspace == known.workspace {
-                return known.clone();
-            }
-            item = Self::new(&item.job_id, item.workspace, Vec::new());
+        Self {
+            job_id: job.id.clone(),
+            workspace: job.workspace.clone(),
+            legacy: job.partial_files.clone(),
         }
-        if !pending.contains(&item) {
-            pending.push(item.clone());
-        }
-        item
     }
 
     fn is_empty(&self) -> bool {
@@ -1189,24 +1140,28 @@ impl PendingCleanup {
 
 /// Records a cleanup in cleanup.json before anything is deleted, so a crash midway is
 /// finished at the next start. Nothing may be deleted when this fails. From then on, the
-/// queue no longer has to remember it. Returns the record.
-fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<PendingCleanup> {
+/// queue no longer has to remember it.
+fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
     let state = app.state::<AppState>();
     #[cfg(test)]
     let _ = crate::test_points::reached("cleanup not saved yet", &item.job_id);
-    let mut recorded = item.clone();
+    let add = |pending: &mut Vec<PendingCleanup>| {
+        if !pending.contains(item) {
+            pending.push(item.clone());
+        }
+    };
     // On disk first, then in memory: when it fails, the list is what it was, with an earlier
     // record of the same files if there is one.
     store::save_transaction(
         &state.cleanup_path(),
         || {
             let mut pending = state.pending_cleanup.lock().unwrap().clone();
-            item.add_to(&mut pending);
+            add(&mut pending);
             #[cfg(test)]
             let _ = crate::test_points::reached("cleanup being saved", &item.job_id);
             Ok(pending)
         },
-        |_| recorded = item.add_to(&mut state.pending_cleanup.lock().unwrap()),
+        |_| add(&mut state.pending_cleanup.lock().unwrap()),
     )
     .map_err(cleanup_save_error)?;
     let settled = |job: &Job| {
@@ -1221,36 +1176,19 @@ fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<PendingCle
         });
         persist_queue(app);
     }
-    Ok(recorded)
+    Ok(())
 }
 
 /// The same for files that nothing else will remember: if it cannot be saved now, the next save of
 /// the list includes it.
-fn remember_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<PendingCleanup> {
+fn remember_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
     register_cleanup(app, item).inspect_err(|_| {
-        item.add_to(&mut app.state::<AppState>().pending_cleanup.lock().unwrap());
+        let state = app.state::<AppState>();
+        let mut pending = state.pending_cleanup.lock().unwrap();
+        if !pending.contains(item) {
+            pending.push(item.clone());
+        }
     })
-}
-
-/// Finds out which files a record means that only names them, and saves that before any of them is
-/// deleted. Returns the record, as another cleanup of the same files may have changed it; `None` if
-/// that has finished.
-fn look_up_partials(app: &AppHandle, item: &PendingCleanup) -> Result<Option<PendingCleanup>> {
-    let state = app.state::<AppState>();
-    let found = PendingCleanup { partials: Partials::Left(download_files::find_partials(&item.legacy)?), ..item.clone() };
-    let replace = |pending: &mut Vec<PendingCleanup>| pending.iter_mut().filter(|p| *p == item).for_each(|p| *p = found.clone());
-    store::save_transaction(
-        &state.cleanup_path(),
-        || {
-            let mut pending = state.pending_cleanup.lock().unwrap().clone();
-            replace(&mut pending);
-            Ok(pending)
-        },
-        |_| replace(&mut state.pending_cleanup.lock().unwrap()),
-    )
-    .map_err(cleanup_save_error)?;
-    let pending = state.pending_cleanup.lock().unwrap();
-    Ok(pending.iter().find(|p| p.job_id == item.job_id && p.workspace == item.workspace && p.legacy == item.legacy).cloned())
 }
 
 /// Deletes a job's leftovers once the state that explains the deletion and the record
@@ -1261,8 +1199,8 @@ fn cleanup_when_recorded(app: &AppHandle, item: PendingCleanup) {
     }
     // The queue on the disk has settled it, so the list may include it.
     match flush_queue(app).and_then(|()| remember_cleanup(app, &item)) {
-        Ok(recorded) => {
-            cleanup_now(app, recorded);
+        Ok(()) => {
+            cleanup_now(app, item);
         }
         Err(e) => notify(app, format!("{e} The unfinished files were left where they are; nothing was deleted.")),
     }
@@ -1286,6 +1224,30 @@ fn quarantined(app: &AppHandle, workspace: &WorkspaceRef) -> bool {
 /// What to do about a download whose work folder is quarantined.
 const QUARANTINED: &str = "Something this download started could not be stopped and may still be running, so its files were left alone. Quit Claws from its icon in the notification area and open it again before you continue this download.";
 
+/// Tells the user which files have the name of a partial file of a cancelled download from before
+/// work folders existed. By now they can be another program's, so Claws leaves them alone. Returns
+/// whether that is done: not while quitting, when nobody would see it, and not while their folder
+/// cannot be read. Then a later start does it.
+fn report_partials(app: &AppHandle, files: &[String]) -> bool {
+    const SHOWN: usize = 5;
+    if files.is_empty() {
+        return true;
+    }
+    if app.state::<AppState>().shutting_down.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(found) = download_files::named_partials(files) else { return false };
+    if !found.is_empty() {
+        let mut names = found.iter().take(SHOWN).map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        if found.len() > SHOWN {
+            names.push_str(&format!(" and {} more", found.len() - SHOWN));
+        }
+        // A start can get here before the window listens.
+        crate::history_mutation::report(app, format!("Claws did not delete these unfinished files: {names}. An earlier version of Claws started that download, and Claws cannot tell whether the files are still from it. Delete them yourself if you do not need them."));
+    }
+    true
+}
+
 /// Deletes a job's leftovers now. If Windows still holds a file, the cleanup is saved
 /// and retried at the next start rather than reported as done.
 fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
@@ -1295,32 +1257,10 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
         notify(app, "Something a cancelled download started could not be stopped and may still be running. Its unfinished files will be removed the next time Claws starts.");
         return false;
     }
-    let mut item = item;
-    let mut trouble = None;
-    if item.partials == Partials::Untouched {
-        match look_up_partials(app, &item) {
-            Ok(Some(found)) => item = found,
-            Ok(None) => return false,
-            // Their folder is not there now. That is no news to the user, and not the end of them.
-            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => trouble = Some(e.to_string()),
-        }
-    }
     // What this leaves undone.
     let mut left = item.clone();
-    if let Partials::Left(files) = &mut left.partials {
-        files.retain(|partial| match partial.remove() {
-            Ok(gone) => !gone,
-            Err(e) => {
-                trouble.get_or_insert(e.to_string());
-                true
-            }
-        });
-        // The queue on the disk may name them still. A start would then look them up once more, and
-        // take for theirs what has such a name by then.
-        if files.is_empty() && flush_queue(app).is_ok() {
-            left = PendingCleanup::new(&item.job_id, left.workspace, Vec::new());
-        }
+    if report_partials(app, &item.legacy) {
+        left.legacy.clear();
     }
     let folder = match &item.workspace {
         // A finished download's retained side file is not an unfinished leftover, even when the job
@@ -1334,12 +1274,7 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
     };
     match folder {
         Ok(()) => left.workspace = None,
-        Err(e) => {
-            trouble.get_or_insert(e.to_string());
-        }
-    }
-    if let Some(e) = trouble {
-        notify(app, format!("Claws could not remove the unfinished files of a cancelled download yet ({e}). It will try again the next time it starts."));
+        Err(e) => notify(app, format!("Claws could not remove the unfinished files of a cancelled download yet ({e}). It will try again the next time it starts.")),
     }
     let removed = left.is_empty();
     let changed = {
@@ -1610,7 +1545,7 @@ fn settle_downloads(app: &AppHandle, quit: Quit) {
             let (item, queued) = match jobs_after_stop.get(&id) {
                 Some((_, true, item)) => (item.clone(), true),
                 Some(_) => continue,
-                None => (PendingCleanup::new(&id, workspace, legacy), false),
+                None => (PendingCleanup { job_id: id, workspace, legacy }, false),
             };
             let checked = item.clone();
             checks.push((item, queued, begin(move || (quit.can_discard)(&checked))));
@@ -1666,11 +1601,8 @@ fn settle_downloads(app: &AppHandle, quit: Quit) {
     // belong to a job that comes back paused. If that save fails, nothing is deleted.
     let mut leftovers: Vec<PendingCleanup> = leftovers.into_iter().filter(|l| !l.is_empty()).collect();
     match flush_queue_within(app, quit.save) {
-        Ok(()) => leftovers.retain_mut(|item| match register_cleanup(app, item) {
-            Ok(recorded) => {
-                *item = recorded;
-                true
-            }
+        Ok(()) => leftovers.retain(|item| match register_cleanup(app, item) {
+            Ok(()) => true,
             Err(e) => {
                 eprintln!("{e} The unfinished files of a cancelled download were kept.");
                 false
@@ -2674,7 +2606,7 @@ fn settle(app: &AppHandle, id: &str, entry: Option<Running>, outcome: &Outcome, 
         } else {
             let mut item = match &job {
                 Some(job) => PendingCleanup::of(job),
-                None => PendingCleanup::new(id, None, Vec::new()),
+                None => PendingCleanup { job_id: id.to_string(), workspace: None, legacy: Vec::new() },
             };
             if let Some(entry) = entry {
                 item.legacy.extend(entry.cleanup);
@@ -2683,7 +2615,6 @@ fn settle(app: &AppHandle, id: &str, entry: Option<Running>, outcome: &Outcome, 
             item.workspace = item.workspace.or_else(|| outcome.workspace.clone());
             item.legacy.sort();
             item.legacy.dedup();
-            let item = PendingCleanup::new(id, item.workspace, item.legacy);
             settle_status(app, id, intent, outcome);
             cancelled = Some(item);
         }
@@ -2703,9 +2634,9 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
         None => !state.running.lock().unwrap().contains_key(id),
     });
     if retired.is_some() {
-        let item = PendingCleanup::new(id, retired, Vec::new());
+        let item = PendingCleanup { job_id: id.to_string(), workspace: retired, legacy: Vec::new() };
         let (handle, record) = (app.clone(), item.clone());
-        let _ = tokio::task::spawn_blocking(move || remember_cleanup(&handle, &record).map(|_| ())).await;
+        let _ = tokio::task::spawn_blocking(move || remember_cleanup(&handle, &record)).await;
         spawn_cleanup(app, item);
     }
     // Library first, then the queue, then the work folder: a crash between any two leaves
@@ -2755,7 +2686,7 @@ async fn finish(app: &AppHandle, id: &str, mut outcome: Outcome) {
             // leftovers remain in the work folder.
             Ok(()) if outcome.success && !outcome.keep_workspace => {
                 let workspace = completed.as_ref().and_then(|j| j.workspace.clone()).or(outcome.workspace);
-                spawn_cleanup(app, PendingCleanup::new(id, workspace, Vec::new()));
+                spawn_cleanup(app, PendingCleanup { job_id: id.to_string(), workspace, legacy: Vec::new() });
             }
             Ok(()) => {}
             // The queue still has the job; its work folder stays for the next start.
@@ -3575,25 +3506,5 @@ pub(crate) mod tests {
             assert!(!starts_final_processing(&format!("started|{name}")), "{name}");
         }
         assert!(starts_final_processing("started"), "an unnamed signal is treated as final processing");
-    }
-
-    #[test]
-    fn partials_are_removed_but_not_the_finished_file() {
-        let dir = std::env::temp_dir().join(format!("claws-partials-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("clip.f137.mp4");
-        for name in ["clip.f137.mp4.part", "clip.f137.mp4.part-Frag3", "clip.f137.mp4.ytdl", "clip.mp4"] {
-            std::fs::write(dir.join(name), b"x").unwrap();
-        }
-        for partial in download_files::find_partials(&[base.to_string_lossy().into_owned()]).unwrap() {
-            assert!(partial.remove().unwrap());
-        }
-        let left: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, vec!["clip.mp4".to_string()]);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

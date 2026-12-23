@@ -54,16 +54,18 @@ pub(crate) fn fixture_tool() -> Option<PathBuf> {
 }
 
 #[test]
-fn legacy_cleanup_leaves_unrelated_files() {
+fn legacy_partials_are_only_those_with_the_exact_names() {
     let dir = temp_dir("prefix");
     for name in ["clip.mp4.part", "clip.mp4.partnership", "clip.mp4.part-Frag2", "clip.mp4.ytdl", "clip.mp4"] {
         std::fs::write(dir.join(name), b"x").unwrap();
     }
-    for partial in crate::download_files::find_partials(&[dir.join("clip.mp4").to_string_lossy().into_owned()]).unwrap() {
-        assert!(partial.remove().unwrap());
-    }
-    assert_eq!(names(&dir), vec!["clip.mp4", "clip.mp4.partnership"]);
+    std::fs::create_dir(dir.join("clip.mp4.part-Frag7")).unwrap();
+    let reported = [dir.join("clip.mp4").to_string_lossy().into_owned()];
+    let found = crate::download_files::named_partials(&reported).unwrap();
+    assert_eq!(found, ["clip.mp4.part", "clip.mp4.part-Frag2", "clip.mp4.ytdl"].map(|name| dir.join(name)));
+    assert_eq!(names(&dir).len(), 6, "it only looks");
     let _ = std::fs::remove_dir_all(dir);
+    assert!(crate::download_files::named_partials(&reported).is_err(), "a folder that is away says nothing");
 }
 
 pub(crate) fn ytdlp() -> Option<PathBuf> {
