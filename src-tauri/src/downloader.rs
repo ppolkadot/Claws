@@ -979,9 +979,9 @@ pub fn prioritize(app: &AppHandle, id: &str) {
 /// starts over in a new attempt and folder, with the cancel cleared. The frozen settings,
 /// destination and options are kept.
 fn start_new_attempt(job: &mut Job) {
-    if job.workspace.take().is_some() {
-        job.attempt += 1;
-    }
+    // Also without a folder to leave: the number tells a late cancel or worker which one it is of.
+    job.workspace = None;
+    job.attempt += 1;
     job.cancel_requested = false;
     job.partial_files.clear();
     job.error = None;

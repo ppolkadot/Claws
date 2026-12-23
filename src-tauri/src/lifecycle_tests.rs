@@ -2939,7 +2939,7 @@ fn trying_again_behind_a_slow_disk_leaves_its_thread_free_and_later_presses_win(
         let (id, old) = owing_cancel(&t, "slow");
         let slow = SlowStore::hold(&t.dir);
         // A removal has a record of its own to save, so the retry's is held back for it.
-        let held = (then == "remove").then(|| stall_record(&id).1);
+        let held = (then == "remove").then(|| stall_record(&id));
         let started = Instant::now();
         downloader::resume(t.handle(), &id);
         let took = started.elapsed();
@@ -2962,6 +2962,7 @@ fn trying_again_behind_a_slow_disk_leaves_its_thread_free_and_later_presses_win(
                 assert!(std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap().contains(&id), "{then}: nothing remembers the old files");
             }
             "remove" => {
+                held.as_ref().unwrap().0.recv_timeout(ARRIVES).unwrap();
                 downloader::remove(t.handle(), &id).unwrap();
                 drop(held);
                 std::thread::sleep(Duration::from_millis(1000));
@@ -3165,6 +3166,34 @@ fn a_cancel_of_an_earlier_attempt_leaves_a_newer_one_alone() {
     }
 }
 
+/// The same for a download that never had a work folder to tell its attempts apart.
+#[test]
+fn a_cancel_of_an_attempt_that_never_ran_leaves_a_newer_one_alone() {
+    let Some(t) = TestApp::new("cancel-waiting") else { return };
+    t.state().settings.lock().unwrap().max_concurrent = 1;
+    let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+    t.wait_job(&blocker, running, "the first download to run");
+    let id = t.enqueue("https://fixture.invalid/hang/waiting");
+    let (arrived, there) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cancel: marker read", &id, move || {
+        arrived.send(()).unwrap();
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let (app, job) = (t.handle().clone(), id.clone());
+    let stale = std::thread::spawn(move || downloader::cancel(&app, &job));
+    there.recv_timeout(ARRIVES).unwrap();
+    downloader::cancel(t.handle(), &id);
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Cancelled);
+    downloader::resume(t.handle(), &id);
+    go.send(()).unwrap();
+    stale.join().unwrap();
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Queued, "the earlier cancel stopped the newer attempt");
+    downloader::pause(t.handle(), &blocker);
+    t.wait_job(&id, running, "the newer attempt to run");
+}
+
 /// Cancelled and tried again while its worker was still getting ready. That worker belongs to the
 /// cancelled attempt, whose folder is being deleted.
 #[test]
@@ -3183,7 +3212,6 @@ fn a_worker_of_a_cancelled_attempt_never_runs_its_tool() {
             downloader::resume(t.handle(), &id);
         }
         let old = t.out.join(crate::download_files::WORK_DIR).join(crate::download_files::folder_name(&id, 0));
-        let recorded = had_folder || point == "prepared";
         let (app, job, folder) = (t.handle().clone(), id.clone(), old.clone());
         let (settled, done) = std::sync::mpsc::channel();
         crate::test_points::at(point, &id, move || {
@@ -3201,12 +3229,10 @@ fn a_worker_of_a_cancelled_attempt_never_runs_its_tool() {
         downloader::pause(t.handle(), &blocker);
         done.recv_timeout(ARRIVES).unwrap_or_else(|_| panic!("{way}: {:?}", t.job(&id)));
         let job = t.wait_job(&id, |job| running(job) && job.downloaded_bytes.is_some(), &way);
-        assert_eq!((job.attempt, t.starts().len()), (u32::from(recorded), 2), "{way}: the cancelled attempt ran");
+        assert_eq!((job.attempt, t.starts().len()), (1, 2), "{way}: the cancelled attempt ran");
         assert_eq!(job.workspace.unwrap().attempt, job.attempt, "{way}");
         assert_eq!(part_file(&t.job(&id).unwrap().workspace.unwrap().path), b"partial", "{way}");
-        if recorded {
-            wait_until(&format!("the old folder to be gone for good ({way})"), || !old.exists());
-        }
+        wait_until(&format!("the old folder to be gone for good ({way})"), || !old.exists());
     }
 }
 
