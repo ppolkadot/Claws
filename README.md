@@ -1,33 +1,61 @@
 # Claws
 
-Claws is a Windows desktop app that saves video, audio, and captions from sites supported by yt-dlp. It also exports Wallpaper Engine Workshop items from your Steam library.
+<img src="src-tauri/icons/128x128.png" alt="" width="72" height="72">
 
-**[Download for Windows](https://github.com/ppolkadot/Claws/releases/latest)** · [User guide](docs/USER_GUIDE.md) · [Source and build instructions](#build-from-source)
+**Save just the part you came for.** Claws is a Windows desktop app for saving
+video, audio, or captions from sites supported by yt-dlp. It also exports
+Wallpaper Engine Workshop items from your Steam library.
 
-Windows 11 x64 · WebView2 required · Unsigned installer with a SHA-256 checksum on GitHub Releases
+[Download for Windows](https://github.com/ppolkadot/Claws/releases/latest) · [What’s new](https://github.com/ppolkadot/Claws/releases) · [User guide](docs/USER_GUIDE.md)
 
-## Get started
+[![Windows CI](https://github.com/ppolkadot/Claws/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ppolkadot/Claws/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-1. Download the x64-setup.exe from GitHub Releases and verify it against the .sha256 file. If you're upgrading, quit Claws from its notification-area icon before running the installer.
-2. Open Claws. If tools are missing, choose **Set up everything** to install yt-dlp, FFmpeg, and Deno.
-3. Paste a link in **Download**, select a format or caption track, and start the job. Finished media downloads appear in **Library**. The default folder is `Downloads\Claws`.
+## Download and start
 
-## What you can save
+Claws needs **Windows 11 x64** and Microsoft Edge **WebView2**, which is included
+with Windows 11. The installer is unsigned, so Windows SmartScreen may warn.
 
-- **Video, audio, and captions.** Pick from the formats the source offers. Use **Compatible** for H.264 video and AAC audio in MP4 when the site offers them, or **Original** to keep the source streams. Export captions without downloading the video. Site support depends on [yt-dlp](https://github.com/yt-dlp/yt-dlp).
-- **Playlists and batches.** Pick individual playlist entries or paste several links, one per line. Pause or cancel jobs in the queue.
-- **Spotify track links.** Claws searches YouTube and lets you choose a match. The audio comes from YouTube and may be a different recording.
-- **Wallpaper Engine.** Save individual Workshop items that Steam has already downloaded. Claws can save the project as ZIP, copy or convert video wallpapers, and record supported scene and web wallpapers. Steam and Wallpaper Engine must be installed. Exports run separately from the media queue and go to your Claws download folder. See the [Wallpaper Engine guide](docs/USER_GUIDE.md#wallpaper-engine) for requirements and limits.
+1. Download the x64 installer and its SHA-256 file from the release page.
+   Compare the checksum before running the installer. If you’re upgrading,
+   quit Claws from its notification-area icon first.
+2. Open Claws. If it’s missing tools, choose **Set up everything** to install
+   yt-dlp, FFmpeg, and Deno.
+3. In **Download**, paste a link and choose what to save. Finished media
+   downloads appear in **Library**. The default folder is **Downloads\Claws**.
 
-## Where your data goes
+## Pick what to keep
 
-The queue, settings, and files stay on your PC. Claws has no telemetry. It connects to source sites, GitHub for tools, Valve for Workshop details, and Spotify and YouTube for track matching. SponsorBlock is off by default and contacts `sponsor.ajay.app` when enabled. See [privacy and security](docs/USER_GUIDE.md#privacy-and-security) for details.
+- **Only need the captions?** Save them without downloading the video. Claws
+  exports captions the source already provides; it doesn’t transcribe audio.
+- **Prefer a file that’s easy to open?** Choose **Compatible** for H.264 video
+  and AAC audio in MP4 when the site offers them. Choose **Original** to keep
+  the source streams. Available formats depend on the site and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- **Have a playlist or a handful of links?** Pick individual playlist entries
+  or paste one link per line. Pause, resume, or retry from **Queue**.
+- **Starting from a Spotify track?** Claws offers YouTube matches for you to
+  preview and pick. The audio comes from YouTube and can be a different recording.
+- **Exporting a wallpaper?** Paste a Wallpaper Engine Workshop item link.
+  Steam must have downloaded the item on this PC. Save the project as a ZIP
+  or use the available video, image, or recording options. See the
+  [Wallpaper Engine guide](docs/USER_GUIDE.md#wallpaper-engine) for format limits.
 
-Only save content you have permission to download.
+## Privacy and help
+
+Claws keeps its queue, settings, and files on your PC and sends no telemetry.
+It connects to media sites and the services needed for tool downloads,
+Workshop lookups, and track matching. SponsorBlock is optional and off by
+default. See [Privacy and security](docs/USER_GUIDE.md#privacy-and-security)
+for details. Only save content you have permission to download.
+
+If a job fails, open its details in **Queue** and check the error before retrying.
+See [Troubleshooting](docs/USER_GUIDE.md#troubleshooting) or
+[report an issue](https://github.com/ppolkadot/Claws/issues).
 
 ## Build from source
 
-Claws uses Rust, Tauri, and plain TypeScript. On Windows, install stable Rust, Node.js 24, WebView2, and the Microsoft C++ build tools.
+Claws uses Rust, Tauri, and TypeScript. On Windows, install stable Rust,
+Node.js 24, WebView2, and the Microsoft C++ build tools. From the repository root:
 
 ```powershell
 npm ci
@@ -35,6 +63,6 @@ npm run tauri dev
 npm run tauri build -- --bundles nsis -- --locked
 ```
 
-Start at the repository root. See the [test commands](docs/USER_GUIDE.md#building-from-source), [developer handoff](docs/HANDOFF.md), and [documentation index](docs/README.md).
+[Build and test guide](docs/USER_GUIDE.md#building-from-source) · [Developer handoff](docs/HANDOFF.md) · [Documentation index](docs/README.md)
 
-[MIT license](LICENSE) · [Project credits](docs/USER_GUIDE.md#acknowledgements-and-license)
+Claws is [MIT licensed](LICENSE). See the [project credits](docs/USER_GUIDE.md#acknowledgements-and-license).
