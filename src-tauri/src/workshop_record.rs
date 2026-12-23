@@ -23,7 +23,7 @@ use crate::{
     bounded_io::read_tail,
     encoder::{self, Encoder},
     export_progress::{FfmpegProgress, ProgressParser, Stage, Tracker, Unit},
-    owned_process::{self, ProcessTree},
+    owned_process::{self, ProcessTree, Unsettled},
     scene_pkg::{Authored, SceneInfo},
     win_window::{self, Display},
     workshop_media::Probe,
@@ -302,7 +302,7 @@ pub fn looks_frozen(differences: &[f64]) -> bool {
 
 /// Looks at three short stretches of the recording for any change between frames. `None` when it
 /// could not be checked: a check that fails is never a reason to throw a recording away.
-async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<bool> {
+async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Result<Option<bool>, Unsettled> {
     let mut differences = Vec::new();
     for share in [0.25, 0.5, 0.75] {
         let start = (f64::from(length) * share - 1.0).max(0.0);
@@ -316,27 +316,27 @@ async fn frozen_capture(ffmpeg: &Path, file: &Path, length: u32, on_spawn: &(dyn
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
-        let stdout = child.stdout.take()?;
+        let Ok(Some(mut child)) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) else { return Ok(None) };
+        let stdout = child.stdout.take().expect("piped stdout");
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::try_join!(
                 async { crate::bounded_io::read_capped(stdout, 256 * 1024).await.map_err(drop) },
                 async { child.wait().await.map_err(drop) },
             )
         }).await;
-        on_spawn(None);
-        let (bytes, status) = match result {
-            Ok(Ok((bytes, status))) if status.success() => (bytes, status),
-            _ => { let _ = child.kill().await; return None; }
+        let ran = match result {
+            Ok(Ok(ran)) => Some(ran),
+            _ => child.kill().await.map(|()| None).map_err(|_| Unsettled)?,
         };
-        let _ = status;
+        on_spawn(None);
+        let Some((bytes, _)) = ran.filter(|(_, status)| status.success()) else { return Ok(None) };
         // The first difference is against nothing; the rest are frame against frame.
         let text = String::from_utf8_lossy(&bytes);
         let channels = ["lavfi.signalstats.YAVG=", "lavfi.signalstats.UAVG=", "lavfi.signalstats.VAVG="].map(|key| parse_channel(&text, key));
-        if channels[0].len() < 2 || channels.iter().any(|values| values.len() != channels[0].len()) { return None; }
+        if channels[0].len() < 2 || channels.iter().any(|values| values.len() != channels[0].len()) { return Ok(None); }
         differences.extend((1..channels[0].len()).map(|i| channels.iter().map(|values| values[i]).fold(0.0_f64, f64::max)));
     }
-    (differences.len() >= 10).then(|| looks_frozen(&differences))
+    Ok((differences.len() >= 10).then(|| looks_frozen(&differences)))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -513,6 +513,9 @@ pub enum Recorded {
     },
     Cancelled,
     LowSpace,
+    /// A tool, or something it left, may still be running and using the file, which is still
+    /// there.
+    Unsettled,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -544,10 +547,10 @@ const STALL: Duration = Duration::from_secs(45);
 const FIRST_OUTPUT_LAG: Duration = Duration::from_millis(500);
 
 /// Records the wallpaper into `request.partial`. The partial file is removed on every way out
-/// except `Done`; the caller publishes it.
+/// except `Done`, when the caller publishes it, and `Unsettled`, when nobody may touch it.
 pub async fn record(request: &RecordRequest<'_>) -> Result<Recorded, RecordFailure> {
     let result = record_inner(request).await;
-    if !matches!(result, Ok(Recorded::Done { .. })) {
+    if !matches!(result, Ok(Recorded::Done { .. } | Recorded::Unsettled)) {
         let _ = std::fs::remove_file(request.partial);
     }
     result
@@ -671,16 +674,13 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
             }
         }
     };
-    let ended = tokio::try_join!(reading, supervising);
-    let detail = match &ended {
-        Ok(_) => errors.await.map(|bytes| crate::workshop_media::tail_text(&bytes)).unwrap_or_default(),
+    let Ok(((), status)) = tokio::try_join!(reading, supervising) else {
         // Something may still be running, and its output may never end.
-        Err(_) => {
-            errors.abort();
-            String::new()
-        }
+        errors.abort();
+        return Ok(Recorded::Unsettled);
     };
-    let Ok(((), Some(status))) = ended else {
+    let detail = errors.await.map(|bytes| crate::workshop_media::tail_text(&bytes)).unwrap_or_default();
+    let Some(status) = status else {
         guard.close_now();
         if low.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Recorded::LowSpace);
@@ -688,8 +688,7 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
         if (request.cancelled)() {
             return Ok(Recorded::Cancelled);
         }
-        let message = if ended.is_ok() { "The recording stopped making progress, so it was not saved. Try again." } else { "FFmpeg stopped unexpectedly while recording." };
-        return Err(fail(message, ""));
+        return Err(fail("The recording stopped making progress, so it was not saved. Try again.", ""));
     };
     if (request.cancelled)() {
         guard.close_now();
@@ -706,15 +705,18 @@ async fn record_inner(request: &RecordRequest<'_>) -> Result<Recorded, RecordFai
         // Not fatal: the recording is complete. The guard tries again when it is dropped.
     }
     let ffprobe = request.ffprobe.ok_or_else(|| fail("Claws couldn't verify the recording because ffprobe is unavailable, so it was not saved.", ""))?;
-    let probe = crate::workshop_media::probe_file_tracked(ffprobe, request.partial, request.on_spawn).await;
+    let Ok(probe) = crate::workshop_media::probe_file_tracked(ffprobe, request.partial, request.on_spawn).await else {
+        return Ok(Recorded::Unsettled);
+    };
     require_probe(probe.as_ref(), capture).map_err(|message| fail(message, ""))?;
     let mut motion_inconclusive = false;
     if request.moves {
         if let CaptureKind::Video { length, .. } = capture.kind {
             match frozen_capture(request.ffmpeg, request.partial, length, request.on_spawn).await {
-                Some(true) => return Err(fail(FROZEN, "")),
-                Some(false) => {},
-                None => motion_inconclusive = true,
+                Ok(Some(true)) => return Err(fail(FROZEN, "")),
+                Ok(Some(false)) => {},
+                Ok(None) => motion_inconclusive = true,
+                Err(Unsettled) => return Ok(Recorded::Unsettled),
             }
         }
     }
@@ -822,59 +824,48 @@ pub async fn record_info(kind: &'static str, scene: Option<SceneInfo>, ffmpeg: O
 
 /// Whether FFmpeg can capture a window (`gfxcapture`). Asked once per FFmpeg.
 pub async fn has_gfxcapture(ffmpeg: &Path) -> bool {
-    has_gfxcapture_tracked(ffmpeg, &|_| true, &|| false).await.unwrap_or(false)
+    has_gfxcapture_tracked(ffmpeg, &|_| true, &|| false).await.ok().flatten().unwrap_or(false)
 }
 
-/// Same as `has_gfxcapture`, but registers the process and returns `None` when cancelled so
-/// a cancelled probe is never cached.
+/// Same as `has_gfxcapture`, but registers the process and returns `None` when cancelled. Only
+/// what FFmpeg said is kept: not that, nor that it could not be started or did not end.
 pub async fn has_gfxcapture_tracked(
     ffmpeg: &Path,
     on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<bool> {
+) -> Result<Option<bool>, Unsettled> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
     if cancelled() {
-        return None;
+        return Ok(None);
     }
     let cache = CACHE.get_or_init(Default::default);
     if let Some(known) = cache.lock().unwrap().get(ffmpeg) {
-        return Some(*known);
+        return Ok(Some(*known));
     }
     let mut command = Command::new(ffmpeg);
     command.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let found = if let Ok(started) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
-        let mut child = started?;
-        let ok = if let Some(stdout) = child.stdout.take() {
-            let result = tokio::time::timeout(Duration::from_secs(20), async {
-                tokio::try_join!(
-                    async { crate::bounded_io::read_capped(stdout, 512 * 1024).await.map_err(drop) },
-                    async { child.wait().await.map_err(drop) },
-                )
-            }).await;
-            match result {
-                Ok(Ok((bytes, status))) => status.success() && String::from_utf8_lossy(&bytes).contains("gfxcapture"),
-                Ok(Err(())) | Err(_) => {
-                    let _ = child.kill().await;
-                    false
-                }
-            }
-        } else {
-            let _ = child.kill().await;
-            false
-        };
-        on_spawn(None);
-        if cancelled() {
-            return None;
-        }
-        ok
-    } else {
-        if cancelled() {
-            return None;
-        }
-        false
+    let mut child = match owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
+        Ok(Some(child)) => child,
+        Ok(None) => return Ok(None),
+        Err(_) => return Ok((!cancelled()).then_some(false)),
     };
+    let stdout = child.stdout.take().expect("piped stdout");
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(
+            async { crate::bounded_io::read_capped(stdout, 512 * 1024).await.map_err(drop) },
+            async { child.wait().await.map_err(drop) },
+        )
+    }).await;
+    let found = match result {
+        Ok(Ok((bytes, status))) => status.success() && String::from_utf8_lossy(&bytes).contains("gfxcapture"),
+        _ => child.kill().await.map(|()| false).map_err(|_| Unsettled)?,
+    };
+    on_spawn(None);
+    if cancelled() {
+        return Ok(None);
+    }
     cache.lock().unwrap().insert(ffmpeg.to_path_buf(), found);
-    Some(found)
+    Ok(Some(found))
 }
 
 #[cfg(test)]
@@ -1180,11 +1171,11 @@ mod tests {
         std::fs::write(&raw, frames).unwrap();
         let status = Command::new(&ffmpeg).args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "16x16", "-r", "10", "-i"]).arg(&raw).args(["-c:v", "ffv1"]).arg(&clip).status().await.unwrap();
         assert!(status.success());
-        assert_eq!(frozen_capture(&ffmpeg, &clip, 6, &|_| true).await, Some(false));
+        assert_eq!(frozen_capture(&ffmpeg, &clip, 6, &|_| true).await, Ok(Some(false)));
         let frozen = dir.join("frozen.mkv");
         let status = Command::new(&ffmpeg).args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=16x16:r=10:d=6", "-c:v", "ffv1"]).arg(&frozen).status().await.unwrap();
         assert!(status.success());
-        assert_eq!(frozen_capture(&ffmpeg, &frozen, 6, &|_| true).await, Some(true));
+        assert_eq!(frozen_capture(&ffmpeg, &frozen, 6, &|_| true).await, Ok(Some(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1242,8 +1233,8 @@ mod tests {
         let present = dir.join("has-gfxcapture.cmd");
         std::fs::write(&absent, "@echo off\r\necho scale\r\n").unwrap();
         std::fs::write(&present, "@echo off\r\necho gfxcapture\r\n").unwrap();
-        assert_eq!(has_gfxcapture_tracked(&absent, &|_| true, &|| false).await, Some(false));
-        assert_eq!(has_gfxcapture_tracked(&present, &|_| true, &|| false).await, Some(true));
+        assert_eq!(has_gfxcapture_tracked(&absent, &|_| true, &|| false).await, Ok(Some(false)));
+        assert_eq!(has_gfxcapture_tracked(&present, &|_| true, &|| false).await, Ok(Some(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1254,7 +1245,7 @@ mod tests {
         let tool = dir.join("leaves-a-program.cmd");
         std::fs::write(&tool, "@echo off\r\necho gfxcapture\r\nstart /b ping -n 40 127.0.0.1\r\n").unwrap();
         let started = Instant::now();
-        assert_eq!(has_gfxcapture_tracked(&tool, &|_| true, &|| false).await, Some(true));
+        assert_eq!(has_gfxcapture_tracked(&tool, &|_| true, &|| false).await, Ok(Some(true)));
         assert!(started.elapsed() < Duration::from_secs(10), "waited for the leftover: {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1280,8 +1271,8 @@ mod tests {
             tree.set_unending(None);
             tree.terminate();
         }
-        assert_eq!(capture.expect("the capture check waited for the leftover"), Some(false));
-        assert_eq!(frozen.expect("the motion check waited for the leftover"), None);
+        assert_eq!(capture.expect("the capture check waited for the leftover"), Err(Unsettled));
+        assert_eq!(frozen.expect("the motion check waited for the leftover"), Err(Unsettled));
         crate::owned_process::tests::remove_folder(&dir);
     }
 
@@ -1436,7 +1427,7 @@ mod tests {
         // A moving scene: the motion check inside record() has already accepted it; prove it here too.
         let tools = crate::download_tests::ffmpeg_dir().unwrap();
         let ffmpeg = tools.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
-        assert_eq!(frozen_capture(&ffmpeg, &run.file, 3, &|_| true).await, Some(false), "a moving scene is not frozen");
+        assert_eq!(frozen_capture(&ffmpeg, &run.file, 3, &|_| true).await, Ok(Some(false)), "a moving scene is not frozen");
         eprintln!("recorded {item}: {} frames, {} bytes, {:.1}s total, events {}", frames, run.bytes, run.elapsed.as_secs_f64(), run.events.len());
         for event in &run.events {
             eprintln!("  {:>6} ms  {:<9}  done {:?} / {:?}  eta {:?}  bytes {:?}", event.elapsed_ms, event.stage.name(), event.done, event.total, event.eta_ms, event.bytes);

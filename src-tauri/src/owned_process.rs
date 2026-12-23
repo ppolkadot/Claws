@@ -41,6 +41,8 @@ struct Tree {
     stopped: Mutex<bool>,
     /// Wakes the owner when it is, who then makes sure that everything ends.
     stopping: Notify,
+    /// The processes `gone` has seen in the job.
+    seen: Mutex<Vec<job::Member>>,
     #[cfg(test)]
     unending: Mutex<Option<hooks::Unending>>,
 }
@@ -99,6 +101,11 @@ impl Tree {
     }
 }
 
+/// Something a tool started could not be shown to have ended, so it may still be running and use
+/// the tool's files. Whoever gets this stops there: it reads, saves, deletes and starts nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unsettled;
+
 /// How long everything may take to be gone once the tool has exited or was stopped. Quitting
 /// waits for its workers a little longer.
 const GONE_WITHIN: Duration = Duration::from_secs(4);
@@ -109,6 +116,7 @@ impl ProcessTree {
             job,
             stopped: Mutex::new(false),
             stopping: Notify::new(),
+            seen: Default::default(),
             #[cfg(test)]
             unending: Default::default(),
         }))
@@ -140,6 +148,19 @@ impl ProcessTree {
         }
     }
 
+    /// Whether nothing of the operation is left. Only the job's own list proves that, and only
+    /// when every process seen in it has really exited: until then it can hold on to its files.
+    pub fn gone(&self) -> bool {
+        let left = self.0.job.process_ids();
+        let mut seen = self.0.seen.lock().unwrap();
+        for id in left.iter().flatten() {
+            if seen.iter().all(|member| member.id != *id) {
+                seen.extend(self.0.job.open(*id).ok().flatten());
+            }
+        }
+        left.is_ok_and(|left| left.is_empty()) && !seen.iter().any(job::Member::running)
+    }
+
     #[cfg(all(test, windows))]
     pub fn process_ids(&self) -> Vec<u32> {
         self.0.job.process_ids().unwrap()
@@ -154,8 +175,7 @@ pub struct OwnedChild {
     pub stderr: Option<ChildStderr>,
     child: Child,
     tree: ProcessTree,
-    /// What was seen in the tree since its end began, and when all of it must be gone.
-    seen: Vec<job::Member>,
+    /// When all of the tree must be gone, once its end has begun.
     gone_by: Option<Instant>,
 }
 
@@ -192,22 +212,15 @@ impl OwnedChild {
         self.wait().await.map(drop)
     }
 
-    /// Ends what is in the job until nothing is. Only the job's own list proves that, and only
-    /// when every process seen in it has really exited: until then it can hold on to its files.
+    /// Ends what is in the job until nothing is.
     async fn settle(&mut self) -> io::Result<()> {
         let deadline = *self.gone_by.get_or_insert_with(|| Instant::now() + GONE_WITHIN);
         loop {
-            let left = self.tree.0.job.process_ids();
-            if left.as_ref().is_ok_and(Vec::is_empty) && !self.seen.iter().any(job::Member::running) {
+            if self.tree.gone() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other("something it started may still be running"));
-            }
-            for id in left.unwrap_or_default() {
-                if self.seen.iter().all(|member| member.id != id) {
-                    self.seen.extend(self.tree.0.job.open(id).ok().flatten());
-                }
             }
             // Every time: one may have been starting another. What comes of it shows above.
             let _ = self.tree.0.terminate();
@@ -252,7 +265,6 @@ fn spawn_with(
         stderr: child.stderr.take(),
         child,
         tree: ProcessTree::new(job),
-        seen: Vec::new(),
         gone_by: None,
     };
     #[cfg(test)]

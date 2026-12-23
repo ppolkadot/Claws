@@ -2300,8 +2300,15 @@ fn a_deletion_that_does_not_end_is_finished_at_the_next_start() {
 
 #[test]
 fn a_cancel_never_settled_before_the_end_keeps_files_that_were_being_moved() {
+    // Cancelled: settled, but Claws ended before the deletion was recorded, or just after.
+    for (tag, status, recorded) in [("ending", JobStatus::Processing, false), ("settled", JobStatus::Cancelled, false), ("recorded", JobStatus::Cancelled, true)] {
+        cancel_while_files_are_moved(tag, status, recorded);
+    }
+}
+
+fn cancel_while_files_are_moved(tag: &str, status: JobStatus, recorded: bool) {
     use crate::download_files::{verify, write_manifest, MoveState, Publication, WorkspaceRef};
-    let Some(t) = TestApp::new("quit-moving") else { return };
+    let Some(t) = TestApp::new(&format!("quit-moving-{tag}")) else { return };
     let (id, workspace) = published_but_not_recorded(&t, "moving");
     t.unblock("history.json");
     let mut manifest = verify(&WorkspaceRef { schema_version: 1, path: workspace.clone(), attempt: 0 }, &id).unwrap();
@@ -2313,12 +2320,18 @@ fn a_cancel_never_settled_before_the_end_keeps_files_that_were_being_moved() {
         let state = t.state();
         let mut jobs = state.jobs.lock().unwrap();
         let job = jobs.iter_mut().find(|j| j.id == id).unwrap();
-        job.status = JobStatus::Processing;
+        job.status = status;
         job.cancel_requested = true;
     }
-    let t = t.restart();
-    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
-    assert!(workspace.join(crate::download_files::MARKER).is_file(), "the record of the move was deleted");
+    let t = t.restart_after(|dir| {
+        if recorded {
+            let cleanup = [downloader::PendingCleanup { job_id: id.clone(), workspace: Some(WorkspaceRef { schema_version: 1, path: workspace.clone(), attempt: 0 }), legacy: Vec::new() }];
+            std::fs::write(dir.join("cleanup.json"), serde_json::to_vec(&cleanup).unwrap()).unwrap();
+        }
+    });
+    assert!(workspace.join(crate::download_files::MARKER).is_file(), "{tag}: the record of the move was deleted");
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused, "{tag}");
+    assert!(t.state().pending_cleanup.lock().unwrap().is_empty(), "{tag}: a later start would delete it");
     downloader::resume(t.handle(), &id);
     t.wait_job(&id, |j| j.status == JobStatus::Completed, "the completion");
     assert_eq!(library_entries(&t, &id), 1);
@@ -2332,7 +2345,13 @@ fn a_cancel_never_settled_before_the_end_keeps_files_whose_marker_cannot_be_read
     use std::os::windows::fs::OpenOptionsExt;
     let Some(t) = TestApp::new("quit-unreadable") else { return };
     let mut jobs = Vec::new();
-    for (name, state) in [("moving", Publication::Publishing), ("moved", Publication::Published)] {
+    let cases = [
+        ("moving", Publication::Publishing, JobStatus::Processing),
+        ("moved", Publication::Published, JobStatus::Processing),
+        ("moving-cancelled", Publication::Publishing, JobStatus::Cancelled),
+        ("moved-cancelled", Publication::Published, JobStatus::Cancelled),
+    ];
+    for (name, state, status) in cases {
         let (id, workspace) = published_but_not_recorded(&t, name);
         t.unblock("history.json");
         if state == Publication::Publishing {
@@ -2344,7 +2363,7 @@ fn a_cancel_never_settled_before_the_end_keeps_files_whose_marker_cannot_be_read
         let state = t.state();
         let mut queue = state.jobs.lock().unwrap();
         let job = queue.iter_mut().find(|j| j.id == id).unwrap();
-        job.status = JobStatus::Processing;
+        job.status = status;
         job.cancel_requested = true;
         jobs.push((id, workspace.join(MARKER)));
     }
@@ -2367,6 +2386,18 @@ fn a_cancel_never_settled_before_the_end_keeps_files_whose_marker_cannot_be_read
         assert_eq!(library_entries(&t, id), 1);
     }
     assert_eq!(t.starts().len(), jobs.len(), "a download ran again");
+}
+
+/// Claws ended after deleting a cancelled download's files and before it saved that it had.
+#[test]
+fn a_cancelled_download_whose_files_are_gone_does_not_come_back() {
+    let Some(t) = TestApp::new("quit-deleted") else { return };
+    let (id, workspace) = downloader::tests::unsettled_cancel(&t, "deleted");
+    t.state().running.lock().unwrap().clear();
+    t.state().jobs.lock().unwrap().iter_mut().find(|j| j.id == id).unwrap().status = JobStatus::Cancelled;
+    let t = t.restart_after(|_| std::fs::remove_dir_all(&workspace).unwrap());
+    assert!(t.job(&id).is_none_or(|job| job.status == JobStatus::Cancelled));
+    wait_until("the queue to let go of it", || !t.saved_queue().iter().any(|job| job.id == id));
 }
 
 #[test]

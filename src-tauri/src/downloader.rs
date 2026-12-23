@@ -462,15 +462,21 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     for job in &mut saved {
         // Committed publication wins over late cancellation, even after Library failure.
         let manifest = job.workspace.as_ref().and_then(|w| download_files::verify(w, &job.id).ok());
-        // A cancel Claws ended without settling. Its files may only go if the marker proves
-        // that none was being moved: otherwise some may be in the output folder already, and
-        // only the marker knows which. If it says so, or cannot be read just now, the job
-        // stays, as it does when quitting settles it.
-        if job.workspace.is_some()
+        // A cancel whose deletion was not recorded before Claws ended. Its files may only go if
+        // the marker proves that none was being moved: otherwise some may be in the output folder
+        // already, and only the marker knows which. If it says so, or cannot be read just now, the
+        // job stays, as it does when quitting settles it. One that was already being deleted may
+        // be gone altogether: that cancel stands.
+        let cancelled = job.status == JobStatus::Cancelled;
+        if job.cancel_requested
+            && job.status != JobStatus::Completed
+            && job.workspace.as_ref().is_some_and(|workspace| !(cancelled && work_folder_is_gone(workspace)))
             && !manifest.as_ref().is_some_and(nothing_moved)
-            && !matches!(job.status, JobStatus::Completed | JobStatus::Cancelled)
         {
             job.cancel_requested = false;
+            if cancelled {
+                job.status = JobStatus::Paused;
+            }
         }
         if let Some(manifest) = manifest.filter(|m| m.state == Publication::Published) {
             job.cancel_requested = false;
@@ -1197,6 +1203,12 @@ pub fn clear_finished(app: &AppHandle) {
 /// Whether all of a download's files are still in its work folder.
 fn nothing_moved(manifest: &download_files::Manifest) -> bool {
     matches!(manifest.state, Publication::Active | Publication::Ready)
+}
+
+/// Whether a work folder has been deleted, rather than being on a drive that is not there now.
+fn work_folder_is_gone(workspace: &WorkspaceRef) -> bool {
+    let missing = std::fs::symlink_metadata(&workspace.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing && workspace.path.ancestors().nth(2).is_some_and(|output| output.is_dir())
 }
 
 /// Unknown, publishing and published workspaces must be left for recovery.

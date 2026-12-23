@@ -40,6 +40,9 @@
 //! captions-empty  writes a captions file with no cues
 //! captions-none   names no file: the site has no captions in that language
 //! A captions scenario started without `--skip-download` fails: no media may be fetched.
+//!
+//! Copied as ffmpeg.exe or ffprobe.exe it does just enough of what Claws asks those for, and always
+//! leaves a quiet `hold` behind. Every start is a line in `fixture-tools.log` beside it.
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -65,7 +68,32 @@ fn wait_for_held(dir: &std::path::Path, name: &str) {
     }
 }
 
+/// ffprobe describes a 30 fps video: 1280x720 and 2 s long for a `.partial` file, and otherwise
+/// 1920x1080, or 3840x2160 if the file's name says 2160. ffmpeg writes its last argument if that is
+/// a `.partial` file.
+fn stand_in(program: &str) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fixture-tools.log")).unwrap();
+    writeln!(log, "{program} {}", args.join(" ")).unwrap();
+    start_child(&dir.join("fixture").join("held"), "hold", program, true);
+    let last = args.last().map(String::as_str).unwrap_or_default();
+    if program == "ffprobe" {
+        let (width, height) = if last.ends_with(".partial") { (1280, 720) } else if last.contains("2160") { (3840, 2160) } else { (1920, 1080) };
+        println!(r#"{{"streams":[{{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","width":{width},"height":{height},"avg_frame_rate":"30/1","nb_frames":"60"}}],"format":{{"format_name":"mov,mp4","duration":"2.0"}}}}"#);
+    } else if last.ends_with(".partial") {
+        std::fs::write(last, b"video").unwrap();
+        println!("frame=60\nout_time_us=2000000\nprogress=end");
+    } else if last == "-filters" {
+        println!("gfxcapture");
+    }
+}
+
 fn main() {
+    let program = std::env::current_exe().ok().and_then(|exe| exe.file_stem().map(|name| name.to_string_lossy().to_lowercase()));
+    if let Some(program) = program.filter(|name| matches!(name.as_str(), "ffmpeg" | "ffprobe") && std::env::args().nth(1).as_deref() != Some("-P")) {
+        return stand_in(&program);
+    }
     let mut args = std::env::args().skip(1);
     let mut dir = PathBuf::from(".");
     let mut scenario = "ok".to_string();

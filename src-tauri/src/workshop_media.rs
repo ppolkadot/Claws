@@ -20,7 +20,7 @@ use crate::{
     download_files::is_link,
     encoder::Encoder,
     export_progress::{FfmpegProgress, ProgressParser},
-    owned_process::{self, ProcessTree},
+    owned_process::{self, ProcessTree, Unsettled},
 };
 
 /// Largest `project.json` Claws reads. Real ones are a few kilobytes.
@@ -289,21 +289,26 @@ impl Probe {
 /// a bounded reply. `None` when ffprobe cannot read it.
 #[cfg(test)]
 pub async fn probe(ffprobe: &Path, input: &Path) -> Option<Probe> {
-    run_probe(ffprobe, input, demuxer(input), &|_| true).await
+    run_probe(ffprobe, input, demuxer(input), &|_| true).await.ok().flatten()
 }
 
 /// Runs ffprobe on a file Claws wrote itself (a recording under a `.partial` name), letting
 /// ffprobe recognise the container.
 #[cfg(test)]
 pub async fn probe_file(ffprobe: &Path, file: &Path) -> Option<Probe> {
-    run_probe(ffprobe, file, None, &|_| true).await
+    run_probe(ffprobe, file, None, &|_| true).await.ok().flatten()
 }
 
-pub async fn probe_file_tracked(ffprobe: &Path, file: &Path, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<Probe> {
+pub async fn probe_file_tracked(ffprobe: &Path, file: &Path, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Result<Option<Probe>, Unsettled> {
     run_probe(ffprobe, file, None, on_spawn).await
 }
 
-async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync)) -> Option<Probe> {
+async fn run_probe(
+    ffprobe: &Path,
+    input: &Path,
+    demuxer: Option<&'static str>,
+    on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
+) -> Result<Option<Probe>, Unsettled> {
     let mut command = Command::new(ffprobe);
     command.args(["-v", "error", "-hide_banner", "-of", "json", "-protocol_whitelist", "file"]);
     command.args([
@@ -314,30 +319,26 @@ async fn run_probe(ffprobe: &Path, input: &Path, demuxer: Option<&'static str>, 
         command.args(["-f", demuxer]);
     }
     command.arg("-i").arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))).ok()??;
-    let stdout = child.stdout.take()?;
+    let Ok(Some(mut child)) = owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) else { return Ok(None) };
+    let stdout = child.stdout.take().expect("piped stdout");
     let ran = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::try_join!(
             async { crate::bounded_io::read_capped(stdout, 256 * 1024).await.map_err(drop) },
             async { child.wait().await.map_err(drop) },
         )
     });
-    let (bytes, status) = match ran.await {
-        Ok(Ok(ran)) => ran,
-        _ => {
-            let _ = child.kill().await;
-            on_spawn(None);
-            return None;
-        }
+    let ran = match ran.await {
+        Ok(Ok(ran)) => Some(ran),
+        _ => child.kill().await.map(|()| None).map_err(|_| Unsettled)?,
     };
     on_spawn(None);
-    status.success().then(|| parse_probe(&bytes)).flatten()
+    Ok(ran.filter(|(_, status)| status.success()).and_then(|(bytes, _)| parse_probe(&bytes)))
 }
 
 /// Probes the declared video, remembering the answer for a file that has not changed (the
 /// estimate asks again on every choice the user makes).
 pub async fn probe_cached(ffprobe: &Path, video: &VideoProject) -> Option<Probe> {
-    probe_cached_tracked(ffprobe, video, &|_| true).await
+    probe_cached_tracked(ffprobe, video, &|_| true).await.ok().flatten()
 }
 
 /// Same as `probe_cached`, but registers the ffprobe process while it runs.
@@ -345,23 +346,24 @@ pub async fn probe_cached_tracked(
     ffprobe: &Path,
     video: &VideoProject,
     on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
-) -> Option<Probe> {
+) -> Result<Option<Probe>, Unsettled> {
     use std::{collections::HashMap, sync::OnceLock};
     type Key = (PathBuf, u64, u64);
     static CACHE: OnceLock<Mutex<HashMap<Key, Probe>>> = OnceLock::new();
-    let modified = fs::metadata(&video.path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let Ok(modified) = fs::metadata(&video.path).and_then(|meta| meta.modified()) else { return Ok(None) };
+    let modified = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let key: Key = (video.path.clone(), video.bytes, modified);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(known) = cache.lock().unwrap().get(&key) {
-        return Some(known.clone());
+        return Ok(Some(known.clone()));
     }
-    let probe = run_probe(ffprobe, &video.path, demuxer(&video.path), on_spawn).await?;
+    let Some(probe) = run_probe(ffprobe, &video.path, demuxer(&video.path), on_spawn).await? else { return Ok(None) };
     let mut known = cache.lock().unwrap();
     if known.len() >= 32 {
         known.clear();
     }
     known.insert(key, probe.clone());
-    Some(probe)
+    Ok(Some(probe))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -552,6 +554,9 @@ pub struct Failure {
 pub enum Outcome {
     Done,
     Cancelled,
+    /// FFmpeg, or something it left, may still be running and writing the file, which is still
+    /// there.
+    Unsettled,
 }
 
 /// A conversion that reports no progress for this long is stopped.
@@ -653,7 +658,7 @@ async fn convert_with_limits(
         Err(_) => {
             // Something may still be running: its output may never end, and it may still write.
             errors.abort();
-            return Err(failure("FFmpeg couldn't convert this wallpaper's video. Save it as a ZIP instead.", String::new()));
+            return Ok(Outcome::Unsettled);
         }
         Ok(((), None)) => {
             let _ = errors.await;
@@ -1010,8 +1015,8 @@ mod tests {
             tree.terminate();
         }
         assert!(left, "nothing was left, so nothing was tested");
-        assert!(converted.expect("the conversion waited for the leftover").is_err());
-        assert_eq!(probed.expect("the probe waited for the leftover"), None);
+        assert!(matches!(converted.expect("the conversion waited for the leftover"), Ok(Outcome::Unsettled)));
+        assert_eq!(probed.expect("the probe waited for the leftover"), Err(Unsettled));
         assert_eq!(std::fs::read(&output).unwrap(), b"unfinished", "deleted while something may still write it");
         crate::owned_process::tests::remove_folder(&dir);
     }

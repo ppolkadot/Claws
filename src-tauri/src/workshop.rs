@@ -20,7 +20,7 @@ use crate::{
     encoder::{self, Encoder},
     error::{AppError, Result},
     export_progress::{self, Stage, StageTime, Tracker, Unit},
-    owned_process::ProcessTree,
+    owned_process::{ProcessTree, Unsettled},
     state::AppState,
     scene_pkg,
     steam::{library_folders, library_project, locate_item, steam_root, ItemState},
@@ -59,8 +59,8 @@ pub fn http_client() -> reqwest::Client {
 pub struct Run {
     pub active: bool,
     pub cancelled: bool,
-    /// FFmpeg or ffprobe, while one runs.
-    pub process: Option<ProcessTree>,
+    /// FFmpeg or ffprobe, while one runs, and any that could not be ended: see `settled`.
+    tools: Vec<ProcessTree>,
     pub partial: Option<PathBuf>,
     space: Option<ExportDiskClaim>,
     /// The Wallpaper Engine window a recording has open (its program and title), so a shutdown
@@ -74,9 +74,16 @@ impl Run {
     /// Cancels the export and stops the tool it runs, if any.
     fn stop(&mut self) {
         self.cancelled = true;
-        if let Some(process) = &self.process {
-            process.terminate();
+        for tool in &self.tools {
+            tool.terminate();
         }
+    }
+
+    /// Whether every tool of the export is gone, with all it started. Until then `partial` may be
+    /// in use: it is not saved, not deleted and not forgotten, and no other export starts.
+    fn settled(&mut self) -> bool {
+        self.tools.retain(|tool| !tool.gone());
+        self.tools.is_empty()
     }
 }
 
@@ -439,6 +446,14 @@ impl<'a> RunGuard<'a> {
         // Own the export slot before releasing the lock. Slow filesystem or window cleanup
         // cannot block cancellation or allow a second export to race the same partial.
         let mut claim = StartingRun(Some(state));
+        state.workshop.lock().unwrap().tools.iter().for_each(ProcessTree::terminate);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !state.workshop.lock().unwrap().settled() {
+            if Instant::now() >= deadline {
+                return Err(Unsettled.into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         if let Some((engine, title)) = stale {
             let (check_engine, check_title) = (engine.clone(), title.clone());
             let closed = tauri::async_runtime::spawn_blocking(move || close(&check_engine, &check_title))
@@ -475,13 +490,13 @@ impl<'a> RunGuard<'a> {
     }
 
     async fn finish(mut self) {
-        let (partial, claim) = {
+        let (partial, claim, settled) = {
             let mut run = self.0.workshop.lock().unwrap();
-            (run.partial.clone(), run.space.take())
+            (run.partial.clone(), run.space.take(), run.settled())
         };
         // Complete normal cleanup and return capacity before another export may start.
         let cleaned = tauri::async_runtime::spawn_blocking(move || {
-            let remaining = partial.filter(|path| !remove_owned_partial(path));
+            let remaining = partial.filter(|path| !settled || !remove_owned_partial(path));
             if let Some(claim) = claim {
                 claim.release_blocking();
             }
@@ -489,8 +504,8 @@ impl<'a> RunGuard<'a> {
         }).await;
         if let Ok(partial) = cleaned {
             let mut run = self.0.workshop.lock().unwrap();
-            let window = run.window.take();
-            *run = Run { window, partial, ..Run::default() };
+            let (window, tools) = (run.window.take(), std::mem::take(&mut run.tools));
+            *run = Run { window, partial, tools, ..Run::default() };
             self.1 = false;
         }
         // Drop also handles a cancelled command or a failed cleanup task.
@@ -507,15 +522,15 @@ impl Drop for RunGuard<'_> {
         if !self.1 {
             return;
         }
-        let (partial, claim) = {
+        let (partial, claim, settled) = {
             let mut run = self.0.workshop.lock().unwrap();
-            (run.partial.take(), run.space.take())
+            (run.partial.clone(), run.space.take(), run.settled())
         };
-        let partial = partial.filter(|path| !remove_owned_partial(path));
+        let partial = partial.filter(|path| !settled || !remove_owned_partial(path));
         {
             let mut run = self.0.workshop.lock().unwrap();
-            let window = run.window.take();
-            *run = Run { window, partial, ..Run::default() };
+            let (window, tools) = (run.window.take(), std::mem::take(&mut run.tools));
+            *run = Run { window, partial, tools, ..Run::default() };
         }
         // Keep the claim until the export worker and its partial cleanup are done.
         drop(claim);
@@ -562,9 +577,13 @@ fn wait_for_export_cleanup(state: &AppState, limit: Duration) {
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let partial = state.workshop.lock().unwrap().partial.clone();
+        let (partial, settled) = {
+            let mut run = state.workshop.lock().unwrap();
+            (run.partial.clone(), run.settled())
+        };
         let Some(partial) = partial else { return };
-        if remove_owned_partial(&partial) {
+        // If a tool may still use it, the next start removes it (`sweep_partials`).
+        if settled && remove_owned_partial(&partial) {
             state.workshop.lock().unwrap().partial = None;
             return;
         }
@@ -609,17 +628,22 @@ fn is_cancelled(state: &AppState) -> bool {
     state.workshop.lock().unwrap().cancelled || state.shutting_down.load(Ordering::SeqCst)
 }
 
+/// Registers a tool of the export before it runs; false means stop now. `None` says that the last
+/// one has ended, but only one that is really gone is let go of.
 fn track_process(state: &AppState, process: Option<ProcessTree>) -> bool {
-    let mut current = state.workshop.lock().unwrap();
-    if process.is_none() {
-        current.process = None;
-        true
-    } else if current.cancelled || state.shutting_down.load(Ordering::SeqCst) {
-        false
-    } else {
-        current.process = process;
-        true
+    let mut run = state.workshop.lock().unwrap();
+    run.settled();
+    let Some(process) = process else { return true };
+    if run.cancelled || state.shutting_down.load(Ordering::SeqCst) {
+        return false;
     }
+    run.tools.push(process);
+    true
+}
+
+/// Fails while a tool of the export may still run. To be asked before anything is saved.
+fn require_settled(state: &AppState) -> std::result::Result<(), Unsettled> {
+    state.workshop.lock().unwrap().settled().then_some(()).ok_or(Unsettled)
 }
 
 /// The tracker for one export: its events go to the interface as `workshop-progress`.
@@ -1084,7 +1108,7 @@ async fn record_media(
     let Some(ffmpeg) = crate::tools::find_ffmpeg(app) else {
         return Ok(SaveResult::Failed { message: NO_FFMPEG.to_string(), detail: None });
     };
-    let Some(capturer) = workshop_record::has_gfxcapture_tracked(&ffmpeg, &on_spawn, &cancelled).await else {
+    let Some(capturer) = workshop_record::has_gfxcapture_tracked(&ffmpeg, &on_spawn, &cancelled).await? else {
         return Ok(SaveResult::Cancelled);
     };
     if !capturer {
@@ -1108,7 +1132,7 @@ async fn record_media(
         return Ok(SaveResult::Cancelled);
     }
     let authored = scene.as_ref().map_or(scene_pkg::Authored::Perspective, |scene| scene.authored);
-    let Some(working) = encoder::available_tracked(&ffmpeg, &on_spawn, &cancelled).await else {
+    let Some(working) = encoder::available_tracked(&ffmpeg, &on_spawn, &cancelled).await? else {
         return Ok(SaveResult::Cancelled);
     };
     let works = |candidate: Encoder| working.contains(&candidate);
@@ -1125,7 +1149,7 @@ async fn record_media(
             detail: None,
         });
     }
-    let Some(chosen) = encoder::pick_tested(&ffmpeg, &working, size.width, size.height, fps, &on_spawn, &cancelled).await else {
+    let Some(chosen) = encoder::pick_tested(&ffmpeg, &working, size.width, size.height, fps, &on_spawn, &cancelled).await? else {
         if cancelled() { return Ok(SaveResult::Cancelled); }
         return Ok(SaveResult::Failed { message: "This PC has no video encoder that can record at that size.".into(), detail: None });
     };
@@ -1169,11 +1193,11 @@ async fn record_media(
         open: &|title, args| start_recording_window(&state.workshop, &state.shutting_down, &engine.exe, title, || workshop_record::engine_command(&engine.exe, args)),
     };
     let recorded = workshop_record::record(&request).await;
-    state.workshop.lock().unwrap().process = None;
     let (repeated, motion_inconclusive) = match recorded {
         Ok(workshop_record::Recorded::Done { repeated_percent, motion_inconclusive }) => (repeated_percent, motion_inconclusive),
         Ok(workshop_record::Recorded::Cancelled) => return Ok(SaveResult::Cancelled),
         Ok(workshop_record::Recorded::LowSpace) => return Ok(SaveResult::Failed { message: LOW_SPACE.into(), detail: None }),
+        Ok(workshop_record::Recorded::Unsettled) => return Err(Unsettled.into()),
         Err(failure) => {
             if cancelled() {
                 return Ok(SaveResult::Cancelled);
@@ -1182,6 +1206,7 @@ async fn record_media(
             return Ok(SaveResult::Failed { message: failure.message, detail: (!detail.trim().is_empty()).then_some(detail) });
         }
     };
+    require_settled(state)?;
     let (output_dir, title) = (output.to_path_buf(), title.to_string());
     let extension = if picture { "png" } else { "mp4" };
     let publish_app = app.clone();
@@ -1245,15 +1270,15 @@ async fn pick_conversion_encoder(
     height: u32,
     on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<Encoder> {
+) -> std::result::Result<Option<Encoder>, Unsettled> {
     if cancelled() {
-        return None;
+        return Ok(None);
     }
     if height <= encoder::SOFTWARE_MAX_HEIGHT {
-        return Some(Encoder::X264);
+        return Ok(Some(Encoder::X264));
     }
-    let working = encoder::available_tracked(ffmpeg, on_spawn, cancelled).await?;
-    Some(encoder::ORDER.into_iter().find(|candidate| candidate.hardware() && working.contains(candidate)).unwrap_or(Encoder::X264))
+    let Some(working) = encoder::available_tracked(ffmpeg, on_spawn, cancelled).await? else { return Ok(None) };
+    Ok(Some(encoder::ORDER.into_iter().find(|candidate| candidate.hardware() && working.contains(candidate)).unwrap_or(Encoder::X264)))
 }
 
 /// Saves the project's declared video and publishes the result. An H.264 MP4 is copied as it
@@ -1294,7 +1319,7 @@ async fn convert_media(
         return Ok(SaveResult::Failed { message: NO_FFMPEG.to_string(), detail: None });
     };
     let probe = match crate::tools::find_ffprobe(app) {
-        Some(ffprobe) => workshop_media::probe_cached_tracked(&ffprobe, &video, &on_spawn).await,
+        Some(ffprobe) => workshop_media::probe_cached_tracked(&ffprobe, &video, &on_spawn).await?,
         None => None,
     };
     if cancelled() {
@@ -1322,6 +1347,7 @@ async fn convert_media(
         return match copied {
             Ok(workshop_media::CopyOutcome::Cancelled) => Ok(SaveResult::Cancelled),
             Ok(workshop_media::CopyOutcome::Done) => {
+                require_settled(state)?;
                 let (output, title) = (output.to_path_buf(), title.to_string());
                 let publish_app = app.clone();
                 let published = tauri::async_runtime::spawn_blocking(move || {
@@ -1350,7 +1376,7 @@ async fn convert_media(
 
     let (width, height, fps) = probe.as_ref().map_or((1920, 1080, 30), |probe| (probe.width, probe.height, probe.fps.round().clamp(1.0, 240.0) as u32));
     let encoder = if format == MediaFormat::Mp4 {
-        let Some(encoder) = pick_conversion_encoder(&ffmpeg, height, &on_spawn, &cancelled).await else {
+        let Some(encoder) = pick_conversion_encoder(&ffmpeg, height, &on_spawn, &cancelled).await? else {
             return Ok(SaveResult::Cancelled);
         };
         encoder
@@ -1397,10 +1423,10 @@ async fn convert_media(
         &on_progress,
     )
     .await;
-    state.workshop.lock().unwrap().process = None;
+    // Whatever is left of the file goes with the run, once that is settled.
     match converted {
+        Ok(workshop_media::Outcome::Unsettled) => return Err(Unsettled.into()),
         Ok(workshop_media::Outcome::Cancelled) => {
-            let _ = fs::remove_file(&partial);
             if low.load(Ordering::SeqCst) {
                 return Ok(SaveResult::Failed { message: LOW_SPACE.into(), detail: None });
             }
@@ -1408,7 +1434,6 @@ async fn convert_media(
         }
         Ok(workshop_media::Outcome::Done) => {}
         Err(failure) => {
-            let _ = fs::remove_file(&partial);
             if low.load(Ordering::SeqCst) {
                 return Ok(SaveResult::Failed { message: LOW_SPACE.into(), detail: None });
             }
@@ -1419,6 +1444,8 @@ async fn convert_media(
             return Ok(SaveResult::Failed { message: failure.message, detail: (!detail.trim().is_empty()).then_some(detail) });
         }
     }
+
+    require_settled(state)?;
 
     // What this conversion taught about speed, for the next estimate.
     let spent = tracker.elapsed().saturating_sub(converting_from).as_secs_f64();
@@ -2069,6 +2096,226 @@ mod tests {
         }
     }
 
+    /// An app whose FFmpeg and ffprobe are the fixture, which leaves a program behind each time.
+    #[cfg(windows)]
+    struct Export {
+        t: crate::lifecycle_tests::TestApp,
+        project: PathBuf,
+        /// The tool that left something which cannot be ended, once it has started.
+        unended: std::rc::Rc<std::cell::RefCell<Option<ProcessTree>>>,
+    }
+
+    #[cfg(windows)]
+    impl Export {
+        fn new(tag: &str, manifest: &str, file: &str) -> Option<Self> {
+            let tool = crate::download_tests::fixture_tool()?;
+            let t = crate::lifecycle_tests::TestApp::new(tag)?;
+            for name in ["ffmpeg.exe", "ffprobe.exe"] {
+                fs::copy(&tool, t.state().bin_dir().join(name)).unwrap();
+            }
+            let project = t.dir.join("project");
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(&t.out).unwrap();
+            fs::write(project.join("project.json"), manifest).unwrap();
+            fs::write(project.join(file), b"not a real one").unwrap();
+            Some(Self { t, project, unended: Default::default() })
+        }
+
+        /// The `nth` tool this thread starts from now on leaves something that cannot be ended.
+        fn leave_unended(&self, nth: usize) {
+            fn at(nth: usize, kept: std::rc::Rc<std::cell::RefCell<Option<ProcessTree>>>) {
+                use crate::owned_process::hooks;
+                hooks::at(&hooks::CREATED, move |tree| {
+                    if nth > 1 {
+                        return at(nth - 1, kept);
+                    }
+                    tree.set_unending(Some(hooks::Unending::Refused));
+                    *kept.borrow_mut() = Some(tree.clone());
+                });
+            }
+            at(nth, self.unended.clone());
+        }
+
+        fn starts(&self) -> Vec<String> {
+            fs::read_to_string(self.t.state().bin_dir().join("fixture-tools.log")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+
+        fn files(&self, extension: &str) -> Vec<PathBuf> {
+            fs::read_dir(&self.t.out).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == extension)).collect()
+        }
+
+        /// What `download_wallpaper` does with an export.
+        fn run<T>(&self, work: impl std::future::Future<Output = T>) -> Result<T> {
+            tauri::async_runtime::block_on(async {
+                let state = self.t.state();
+                let run = RunGuard::begin(&state).await?;
+                let result = timeout(Duration::from_secs(40), work).await.expect("the export ends in time");
+                run.finish().await;
+                Ok(result)
+            })
+        }
+
+        fn convert(&self) -> Result<Result<SaveResult>> {
+            let state = self.t.state();
+            let tracker = Tracker::new("test", |_| {});
+            self.run(convert_media(self.t.handle(), &state, &tracker, &self.project, &self.t.out, (7, "Rain"), MediaFormat::Mp4, &ExportOptions::default()))
+        }
+
+        /// Nothing uses, deletes or replaces the export's file while its tool may still run, and
+        /// everything is as usual once that is gone.
+        fn assert_held(&self, what: &str, partials: usize) {
+            let state = self.t.state();
+            let tree = self.unended.borrow_mut().take().unwrap_or_else(|| panic!("{what}: nothing was left, so nothing was tested"));
+            assert!(!tree.process_ids().is_empty(), "{what}: nothing runs any more");
+            assert!(self.files("mp4").is_empty(), "{what}: saved while a tool may still run");
+            let check = |when: &str| {
+                assert_eq!(self.files("partial").len(), partials, "{what}: the unfinished file, {when}");
+                let run = state.workshop.lock().unwrap();
+                assert!(!run.tools.is_empty(), "{what}: the tool was forgotten, {when}");
+                assert_eq!(run.partial.iter().filter(|path| path.exists()).count(), partials, "{what}: the unfinished file was forgotten, {when}");
+            };
+            check("after the export");
+            let again = tauri::async_runtime::block_on(RunGuard::begin(&state)).err().map(|error| error.to_string());
+            assert!(again.as_ref().is_some_and(|error| error.contains("may still be running")), "{what}: another export began: {again:?}");
+            check("after trying again");
+            wait_for_export_cleanup(&state, Duration::ZERO);
+            check("after quitting");
+            tree.set_unending(None);
+            tree.terminate();
+            crate::lifecycle_tests::wait_until("the leftover to end", || tree.gone());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_conversion_with_a_tool_that_cannot_be_ended_saves_deletes_and_starts_nothing() {
+        // ffprobe, then for a 4K source the check of the first encoder, then the conversion.
+        for (what, nth, file, partials) in [("ffprobe", 1, "clip.webm", 0), ("the encoder check", 2, "clip-2160.webm", 0), ("the conversion", 2, "clip.webm", 1)] {
+            let Some(export) = Export::new(&format!("unended-{nth}-{partials}"), &format!(r#"{{"type":"video","file":"{file}"}}"#), file) else { return };
+            export.leave_unended(nth);
+            let error = export.convert().unwrap().err().map(|error| error.to_string());
+            assert_eq!(export.starts().len(), nth, "{what}: it went on: {:?}", export.starts());
+            export.assert_held(what, partials);
+            assert!(error.as_ref().is_some_and(|error| error.contains("may still be running")), "{what}: {error:?}");
+            // The leftover is gone: an ordinary export, which also removes the unfinished file.
+            assert!(matches!(export.convert(), Ok(Ok(SaveResult::Done(_)))), "{what}: the next export");
+            assert_eq!((export.files("mp4").len(), export.files("partial").len()), (1, 0), "{what}");
+            assert!(export.t.state().workshop.lock().unwrap().tools.is_empty(), "{what}");
+            let last = export.starts().pop().unwrap();
+            let encoder = if file.contains("2160") { "h264_nvenc" } else { "libx264" };
+            assert!(last.contains(encoder), "{what}: what the failed check said was remembered: {last}");
+        }
+    }
+
+    /// The command was dropped halfway, so nothing of it ran to its end.
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_export_keeps_its_file_while_a_tool_may_still_use_it() {
+        let Some(export) = Export::new("unended-dropped", r#"{"type":"video","file":"clip.webm"}"#, "clip.webm") else { return };
+        let state = export.t.state();
+        let partial = export.t.out.join("dropped.partial");
+        export.leave_unended(1);
+        tauri::async_runtime::block_on(async {
+            let run = RunGuard::begin(&state).await.unwrap();
+            assert!(register_partial(&state, &partial));
+            let mut command = Command::new(state.bin_dir().join("ffmpeg.exe"));
+            let mut tool = crate::owned_process::spawn_registered(command.arg(&partial), |tree| track_process(&state, Some(tree))).unwrap().unwrap();
+            assert!(tool.wait().await.is_err());
+            drop(tool);
+            assert!(track_process(&state, None));
+            assert_eq!(require_settled(&state), Err(Unsettled), "it may be saved");
+            drop(run);
+        });
+        export.assert_held("the dropped export", 1);
+        assert_eq!(require_settled(&state), Ok(()));
+        export.run(async {}).unwrap();
+        assert!(!partial.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_does_not_begin_after_a_check_whose_tool_cannot_be_ended() {
+        // A scene that cannot be read: should it go on, it still ends before Wallpaper Engine is asked.
+        let Some(export) = Export::new("unended-gfxcapture", r#"{"type":"scene","file":"scene.json"}"#, "scene.pkg") else { return };
+        let state = export.t.state();
+        let tracker = Tracker::new("test", |_| {});
+        let options = ExportOptions::default();
+        export.leave_unended(1);
+        let outcome = export.run(record_media(export.t.handle(), &state, &tracker, &export.project, &export.t.out, (7, "Rain"), ExportFormat::Mp4, &options)).unwrap();
+        assert_eq!(export.starts().len(), 1);
+        export.assert_held("the capture check", 0);
+        let error = outcome.err().map(|error| error.to_string());
+        assert!(error.as_ref().is_some_and(|error| error.contains("may still be running")), "{error:?}");
+        let ffmpeg = state.bin_dir().join("ffmpeg.exe");
+        assert!(tauri::async_runtime::block_on(workshop_record::has_gfxcapture(&ffmpeg)), "what the failed check said was remembered");
+
+        // The test of an encoder at the size of the recording.
+        export.leave_unended(1);
+        let before = export.starts().len();
+        let (cancelled, on_spawn) = (|| is_cancelled(&state), |process| track_process(&state, process));
+        let picked = export.run(encoder::pick_tested(&ffmpeg, &[Encoder::Nvenc, Encoder::Amf], 1280, 720, 30, &on_spawn, &cancelled)).unwrap();
+        assert_eq!(export.starts().len(), before + 1, "it went on to the next encoder");
+        export.assert_held("the encoder test", 0);
+        assert_eq!(format!("{picked:?}"), "Err(Unsettled)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_with_a_tool_that_cannot_be_ended_is_neither_saved_nor_deleted() {
+        for (what, nth) in [("the capture", 1), ("the check with ffprobe", 2), ("the check for movement", 3), ("nothing", 0)] {
+            let Some(export) = Export::new(&format!("unended-recording-{nth}"), r#"{"type":"scene","file":"scene.json"}"#, "scene.json") else { return };
+            let state = export.t.state();
+            // Stands in for Wallpaper Engine, and is no program that could be asked anything.
+            let engine = workshop_record::Engine { exe: std::env::current_exe().unwrap() };
+            let bin = state.bin_dir();
+            let (ffmpeg, ffprobe) = (bin.join("ffmpeg.exe"), bin.join("ffprobe.exe"));
+            let project_json = export.project.join("project.json");
+            let partial = export.t.out.join("recording.partial");
+            let tracker = Tracker::new("test", |_| {});
+            let (cancelled, on_spawn) = (|| is_cancelled(&state), |process| track_process(&state, process));
+            let announce = |window: Option<&str>| {
+                state.workshop.lock().unwrap().window = window.map(|title| (engine.exe.clone(), title.to_string()));
+            };
+            let request = workshop_record::RecordRequest {
+                ffmpeg: &ffmpeg,
+                ffprobe: Some(&ffprobe),
+                engine: &engine,
+                project_json: &project_json,
+                partial: &partial,
+                capture: workshop_record::Capture { width: 1280, height: 720, fps: 30, kind: workshop_record::CaptureKind::Video { length: 2, encoder: Encoder::X264 } },
+                pre_roll: 0,
+                moves: true,
+                tracker: &tracker,
+                cancelled: &cancelled,
+                on_spawn: &on_spawn,
+                low_space: &|| false,
+                announce: &announce,
+                open: &|title, _| {
+                    let title = title.to_string();
+                    std::thread::spawn(move || hidden_window(&title, Duration::from_secs(30)));
+                    Ok(true)
+                },
+            };
+            if nth > 0 {
+                export.leave_unended(nth);
+            }
+            let outcome = export.run(async {
+                assert!(register_partial(&state, &partial));
+                workshop_record::record(&request).await
+            }).unwrap();
+            if nth == 0 {
+                assert!(matches!(outcome, Ok(workshop_record::Recorded::Done { .. })), "{outcome:?}");
+                assert!(state.workshop.lock().unwrap().tools.is_empty());
+                continue;
+            }
+            assert_eq!(export.starts().len(), nth, "{what}: it went on: {:?}", export.starts());
+            export.assert_held(what, 1);
+            assert_eq!(format!("{outcome:?}"), "Ok(Unsettled)", "{what}");
+            export.run(async {}).unwrap();
+            assert!(!partial.exists(), "{what}: the next export did not remove it");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_slow_launch_does_not_use_up_the_wait_for_its_window() {
@@ -2637,18 +2884,18 @@ mod tests {
             workshop_record::has_gfxcapture_tracked(&gfx_path, &|process| track_process(&state, process), &|| is_cancelled(&state)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().tools.is_empty() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().process.is_some(), "gfxcapture probe process must be registered");
-        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
+        assert!(!state.workshop.lock().unwrap().tools.is_empty(), "gfxcapture probe process must be registered");
+        let tree = state.workshop.lock().unwrap().tools[0].clone();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("gfxcapture probe stopped promptly").unwrap();
-        assert_eq!(res, None);
+        assert!(matches!(res, Ok(None)), "{res:?}");
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
         crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
-        assert!(state.workshop.lock().unwrap().process.is_none());
+        assert!(state.workshop.lock().unwrap().tools.is_empty());
         drop(_guard);
 
         // Replace with a fast script outputting gfxcapture: proves the cancelled run did not poison the cache.
@@ -2664,18 +2911,18 @@ mod tests {
             encoder::available_tracked(&enc_path, &|process| track_process(&state, process), &|| is_cancelled(&state)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().tools.is_empty() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().process.is_some(), "encoder probe process must be registered");
-        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
+        assert!(!state.workshop.lock().unwrap().tools.is_empty(), "encoder probe process must be registered");
+        let tree = state.workshop.lock().unwrap().tools[0].clone();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("encoder probe stopped promptly").unwrap();
-        assert_eq!(res, None);
+        assert!(matches!(res, Ok(None)), "{res:?}");
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
         crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
-        assert!(state.workshop.lock().unwrap().process.is_none());
+        assert!(state.workshop.lock().unwrap().tools.is_empty());
         drop(_guard);
 
         // 3. probe_cached_tracked registers its process and kills child promptly on cancel.
@@ -2688,18 +2935,18 @@ mod tests {
             workshop_media::probe_cached_tracked(&probe_path, &video, &|process| track_process(&state, process)).await
         });
         let wait_pid = Instant::now();
-        while state.workshop.lock().unwrap().process.is_none() && wait_pid.elapsed() < Duration::from_secs(5) {
+        while state.workshop.lock().unwrap().tools.is_empty() && wait_pid.elapsed() < Duration::from_secs(5) {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(state.workshop.lock().unwrap().process.is_some(), "ffprobe process must be registered");
-        let tree = state.workshop.lock().unwrap().process.clone().unwrap();
+        assert!(!state.workshop.lock().unwrap().tools.is_empty(), "ffprobe process must be registered");
+        let tree = state.workshop.lock().unwrap().tools[0].clone();
         let cancel_started = Instant::now();
         cancel_wallpaper_download(app.state());
         let res = timeout(Duration::from_secs(5), task).await.expect("ffprobe stopped promptly").unwrap();
-        assert_eq!(res, None);
+        assert!(matches!(res, Ok(None)), "{res:?}");
         assert!(cancel_started.elapsed() < Duration::from_secs(5));
         crate::lifecycle_tests::wait_until("the script and its ping to end", || tree.process_ids().is_empty());
-        assert!(state.workshop.lock().unwrap().process.is_none());
+        assert!(state.workshop.lock().unwrap().tools.is_empty());
         drop(_guard);
 
         let _ = fs::remove_dir_all(dir);

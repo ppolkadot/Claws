@@ -12,7 +12,7 @@ use std::{
 
 use tokio::process::Command;
 
-use crate::owned_process::{self, ProcessTree};
+use crate::owned_process::{self, ProcessTree, Unsettled};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoder {
@@ -147,6 +147,8 @@ where F: FnMut(Encoder) -> Fut, Fut: std::future::Future<Output = bool> {
     None
 }
 
+/// Which of the `working` encoders really records a picture this size. `None` when none does or
+/// when cancelled.
 pub async fn pick_tested(
     ffmpeg: &Path,
     working: &[Encoder],
@@ -155,10 +157,10 @@ pub async fn pick_tested(
     fps: u32,
     on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<Encoder> {
+) -> Result<Option<Encoder>, Unsettled> {
     for encoder in ORDER {
         if cancelled() {
-            return None;
+            return Ok(None);
         }
         if !encoder.handles(height, fps) || (encoder != Encoder::X264 && !working.contains(&encoder)) {
             continue;
@@ -171,47 +173,54 @@ pub async fn pick_tested(
         command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = match owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
             Ok(Some(child)) => child,
-            Ok(None) => return None,
+            Ok(None) => return Ok(None),
             Err(_) => continue,
         };
-        let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
-        if result.is_err() {
-            let _ = child.kill().await;
-        }
+        let succeeded = encoded(&mut child).await?;
         on_spawn(None);
         if cancelled() {
-            return None;
+            return Ok(None);
         }
-        if matches!(result, Ok(Ok(status)) if status.success()) {
-            return Some(encoder);
+        if succeeded {
+            return Ok(Some(encoder));
         }
     }
-    None
+    Ok(None)
+}
+
+/// Whether a short encode succeeds, and in time. It has ended, with all it started, either way.
+async fn encoded(child: &mut owned_process::OwnedChild) -> Result<bool, Unsettled> {
+    match tokio::time::timeout(Duration::from_secs(20), child.wait()).await {
+        Ok(Ok(status)) => Ok(status.success()),
+        _ => child.kill().await.map(|()| false).map_err(|_| Unsettled),
+    }
 }
 
 /// Which encoders this FFmpeg can really use on this PC, in probe order. Each is tried with a
 /// short encode; the answer is kept for the life of the app.
 pub async fn available(ffmpeg: &Path) -> Vec<Encoder> {
-    available_tracked(ffmpeg, &|_| true, &|| false).await.unwrap_or_default()
+    available_tracked(ffmpeg, &|_| true, &|| false).await.ok().flatten().unwrap_or_default()
 }
 
 /// Same as `available`, but registers each process and stops between probes on cancel.
-/// Returns `None` when cancelled so partial results are never cached.
+/// Returns `None` when cancelled. Only a complete answer is kept: not that, nor one with an
+/// encoder whose check could not be started or did not end.
 pub async fn available_tracked(
     ffmpeg: &Path,
     on_spawn: &(dyn Fn(Option<ProcessTree>) -> bool + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<Vec<Encoder>> {
+) -> Result<Option<Vec<Encoder>>, Unsettled> {
     if cancelled() {
-        return None;
+        return Ok(None);
     }
     if let Some(known) = cache().lock().unwrap().get(ffmpeg) {
-        return Some(known.clone());
+        return Ok(Some(known.clone()));
     }
     let mut working = Vec::new();
+    let mut complete = true;
     for encoder in ORDER {
         if cancelled() {
-            return None;
+            return Ok(None);
         }
         if encoder == Encoder::X264 {
             working.push(encoder);
@@ -221,23 +230,25 @@ pub async fn available_tracked(
         command.args(probe_args(encoder)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = match owned_process::spawn_registered(&mut command, |tree| on_spawn(Some(tree))) {
             Ok(Some(child)) => child,
-            Ok(None) => return None,
-            Err(_) => continue,
+            Ok(None) => return Ok(None),
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
-        let result = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
-        if result.is_err() {
-            let _ = child.kill().await;
-        }
+        let succeeded = encoded(&mut child).await?;
         on_spawn(None);
         if cancelled() {
-            return None;
+            return Ok(None);
         }
-        if matches!(result, Ok(Ok(status)) if status.success()) {
+        if succeeded {
             working.push(encoder);
         }
     }
-    cache().lock().unwrap().insert(ffmpeg.to_path_buf(), working.clone());
-    Some(working)
+    if complete {
+        cache().lock().unwrap().insert(ffmpeg.to_path_buf(), working.clone());
+    }
+    Ok(Some(working))
 }
 
 #[cfg(test)]
@@ -272,7 +283,7 @@ mod tests {
         let ffmpeg = tools.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
         let events = Mutex::new(Vec::new());
         let chosen = pick_tested(&ffmpeg, &[], 640, 360, 30, &|process| { events.lock().unwrap().push(process.is_some()); true }, &|| false).await;
-        assert_eq!(chosen, Some(Encoder::X264));
+        assert_eq!(chosen, Ok(Some(Encoder::X264)));
         let events = events.lock().unwrap();
         assert_eq!(events.first(), Some(&true));
         assert_eq!(events.last(), Some(&false));
@@ -313,7 +324,7 @@ mod tests {
         first.terminate();
 
         let chosen = tokio::time::timeout(Duration::from_secs(5), task).await.expect("probe stopped promptly").unwrap();
-        assert_eq!(chosen, None);
+        assert_eq!(chosen, Ok(None));
         assert_eq!(spawned.lock().unwrap().len(), 1, "candidate 2 must not be spawned after cancel");
         let _ = std::fs::remove_dir_all(dir);
     }

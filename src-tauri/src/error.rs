@@ -35,6 +35,13 @@ impl From<reqwest::Error> for AppError {
     }
 }
 
+/// For a wallpaper export: the next one is refused with the same words until the tool is gone.
+impl From<crate::owned_process::Unsettled> for AppError {
+    fn from(_: crate::owned_process::Unsettled) -> Self {
+        Self::msg("Something a wallpaper export started could not be stopped and may still be running, so nothing was saved and its files were left alone. Try again in a moment. If this comes back, quit Claws from its icon in the notification area and open it again.")
+    }
+}
+
 // Commands return errors to the frontend as plain strings.
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
