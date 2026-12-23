@@ -216,6 +216,23 @@ fn file_id_of(file: &fs::File) -> io::Result<Option<FileIdentity>> {
     Ok(Some(FileIdentity::FileId { volume: info.VolumeSerialNumber, id }))
 }
 
+/// The file id of a file or a folder. It is not part of the content, so it can also be read while
+/// another program keeps the file to itself. `None` where the volume has no such ids.
+fn id_without_reading(path: &Path) -> io::Result<Option<FileIdentity>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        // Folders cannot be opened without it.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+        file_id_of(&file)
+    }
+    #[cfg(not(windows))]
+    fs::symlink_metadata(path).map(|_| None)
+}
+
 #[cfg(test)]
 pub fn content_identity(path: &Path) -> io::Result<FileIdentity> {
     content_of(&mut fs::File::open(path)?)
@@ -981,6 +998,67 @@ pub fn is_legacy_partial(name: &str, entry: &str) -> bool {
     let Some(frag) = rest.strip_prefix(".part-Frag") else { return false };
     let digits = frag.strip_suffix(".part").unwrap_or(frag);
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// A partial file of a download started before work folders existed, as it was when it was looked
+/// up. Only that very file is deleted, whatever has its name by then.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Partial {
+    path: PathBuf,
+    identity: FileIdentity,
+    /// Of the folder it is in; `None` where the volume has no file ids.
+    folder: Option<FileIdentity>,
+}
+
+impl Partial {
+    /// Whether it belongs to this reported file.
+    pub fn is_of(&self, file: &str) -> bool {
+        let file = Path::new(file);
+        let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        self.path.parent() == file.parent() && name(file).zip(name(&self.path)).is_some_and(|(name, entry)| is_legacy_partial(&name, &entry))
+    }
+
+    /// Deletes it, and returns whether it is gone. It is not when its folder is away: on a drive
+    /// that is not connected, renamed, or with another one in its place.
+    pub fn remove(&self) -> Result<bool, RemoveError> {
+        match remove_verified(&self.path, &self.identity) {
+            Ok(Removal::Deleted) => Ok(true),
+            Ok(Removal::Missing) | Err(RemoveError::Replaced) => {
+                let folder = self.path.parent().and_then(|folder| id_without_reading(folder).ok().flatten());
+                Ok(folder.is_some() && folder == self.folder)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The partial files of these reported files: exactly `<name>.part`, `<name>.ytdl` and
+/// `<name>.part-Frag<n>` next to each, never anything else that merely starts with the same name.
+/// All of them or an error, which says nothing about whether there are any. Blocking: on a volume
+/// without file ids it reads them whole.
+pub fn find_partials(files: &[String]) -> io::Result<Vec<Partial>> {
+    let mut found = Vec::new();
+    for file in files {
+        let path = Path::new(file);
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            continue;
+        };
+        let folder = id_without_reading(dir)?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let named = entry.file_name().to_str().is_some_and(|entry| is_legacy_partial(name, entry));
+            if named && entry.file_type()?.is_file() {
+                let path = entry.path();
+                let identity = match id_without_reading(&path)? {
+                    Some(id) => id,
+                    None => content_of(&mut fs::File::open(&path)?)?,
+                };
+                found.push(Partial { path, identity, folder: folder.clone() });
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

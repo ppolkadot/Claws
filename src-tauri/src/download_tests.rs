@@ -59,7 +59,9 @@ fn legacy_cleanup_leaves_unrelated_files() {
     for name in ["clip.mp4.part", "clip.mp4.partnership", "clip.mp4.part-Frag2", "clip.mp4.ytdl", "clip.mp4"] {
         std::fs::write(dir.join(name), b"x").unwrap();
     }
-    downloader::remove_partials_now(&[dir.join("clip.mp4").to_string_lossy().into_owned()]).unwrap();
+    for partial in crate::download_files::find_partials(&[dir.join("clip.mp4").to_string_lossy().into_owned()]).unwrap() {
+        assert!(partial.remove().unwrap());
+    }
     assert_eq!(names(&dir), vec!["clip.mp4", "clip.mp4.partnership"]);
     let _ = std::fs::remove_dir_all(dir);
 }
