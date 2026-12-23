@@ -1048,8 +1048,8 @@ fn a_retry_while_old_files_are_locked_keeps_both_safe() {
     assert!(first.exists(), "the locked folder cannot have gone");
     assert!(t.state().pending_cleanup.lock().unwrap().iter().any(|p| p.workspace.as_ref().is_some_and(|w| w.path == first)));
 
-    drop(lock);
-    downloader::retry_pending_cleanup(t.handle(), recorded(&t));
+    // Only a start tries again, when no worker has the download yet.
+    let t = t.restart_after(|_| drop(lock));
     assert!(!first.exists());
     assert_eq!(part_file(&second), b"partial");
     assert!(t.state().pending_cleanup.lock().unwrap().is_empty());
@@ -3257,6 +3257,53 @@ fn a_download_paused_and_resumed_before_its_tool_runs_starts_once() {
     let job = t.wait_job(&id, |job| running(job) && job.downloaded_bytes.is_some(), "the download to run");
     assert!(*seen.lock().unwrap());
     assert_eq!((job.attempt, t.starts().len()), (0, 2));
+}
+
+/// Twice in a row, and the second worker is still the only one that has the download: the first
+/// one, ending, gives up its own claim and no other.
+#[test]
+fn a_download_paused_and_resumed_twice_before_its_tool_runs_has_one_worker() {
+    let Some(t) = TestApp::new("requeued-twice") else { return };
+    t.state().settings.lock().unwrap().max_concurrent = 1;
+    let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+    t.wait_job(&blocker, running, "the first download to run");
+    let id = t.enqueue("https://fixture.invalid/hang/twice");
+    let (tell, told) = std::sync::mpsc::channel();
+    // Not on the thread of the worker: the runtime keeps what that starts for it alone.
+    let press = |app: &AppHandle, id: &str| {
+        let (app, id) = (app.clone(), id.to_string());
+        std::thread::spawn(move || {
+            downloader::pause(&app, &id);
+            downloader::resume(&app, &id);
+        })
+        .join()
+        .unwrap();
+    };
+    let (app, job) = (t.handle().clone(), id.clone());
+    crate::test_points::at("prepared", &id, move || {
+        press(&app, &job);
+        let (app, second) = (app.clone(), job.clone());
+        crate::test_points::at("prepared", &job, move || {
+            wait_until("the first worker to end", || app.state::<AppState>().workers.load(std::sync::atomic::Ordering::SeqCst) == 1);
+            press(&app, &second);
+            // Whoever else could claim it has its tool running by then.
+            std::thread::sleep(Duration::from_millis(1000));
+            tell.send(()).unwrap();
+            Ok(())
+        });
+        Ok(())
+    });
+    downloader::pause(t.handle(), &blocker);
+    told.recv_timeout(ARRIVES).unwrap();
+    t.wait_job(&id, |job| running(job) && job.downloaded_bytes.is_some(), "the download to run");
+    std::thread::sleep(Duration::from_millis(500));
+    let starts = t.starts().len();
+    downloader::cancel(t.handle(), &id);
+    let ended = Instant::now();
+    while worker_count(&t) > 0 && ended.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!((starts, worker_count(&t)), (2, 0), "(tools started, workers the cancel did not reach)");
 }
 
 /// The worker of a cancelled download settles it only after quitting stopped waiting for it, while

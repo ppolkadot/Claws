@@ -547,7 +547,7 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     let app = app.clone();
     std::thread::spawn(move || {
         for (id, manifest) in recovered {
-            let slot = WorkerSlot { app: app.clone(), id: id.clone() };
+            let slot = WorkerSlot::new(&app, &id);
             let state = app.state::<AppState>();
             if !state.shutting_down.load(Ordering::SeqCst) {
                 let verified = manifest.validated_media();
@@ -734,17 +734,32 @@ fn options_key(options: &DownloadOptions) -> String {
     serde_json::to_string(options).unwrap_or_default()
 }
 
-/// Keeps `AppState::workers` and `live_jobs` accurate however `run_job` ends.
+/// A worker's claim on its job in `AppState::live_jobs`, and its place in `workers`. Keeps both
+/// accurate however `run_job` ends.
 struct WorkerSlot {
     app: AppHandle,
     id: String,
+    claimed: bool,
+}
+
+impl WorkerSlot {
+    /// For a job that has just been entered in `live_jobs`, and a worker that has been counted.
+    fn new(app: &AppHandle, id: &str) -> Self {
+        Self { app: app.clone(), id: id.to_string(), claimed: true }
+    }
+
+    /// Gives the job up, once: after that, an entry in `live_jobs` is the claim of a later worker.
+    fn release(&mut self) {
+        if std::mem::take(&mut self.claimed) {
+            self.app.state::<AppState>().live_jobs.lock().unwrap().remove(&self.id);
+        }
+    }
 }
 
 impl Drop for WorkerSlot {
     fn drop(&mut self) {
-        let state = self.app.state::<AppState>();
-        state.live_jobs.lock().unwrap().remove(&self.id);
-        state.workers.fetch_sub(1, Ordering::SeqCst);
+        self.release();
+        self.app.state::<AppState>().workers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -793,14 +808,7 @@ pub fn pump(app: &AppHandle) {
         let Some(job) = claimed else { break };
         emit_job(app, &job);
         state.workers.fetch_add(1, Ordering::SeqCst);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let _slot = WorkerSlot {
-                app: app.clone(),
-                id: job.id.clone(),
-            };
-            run_job(app, job.id).await
-        });
+        tauri::async_runtime::spawn(run_job(WorkerSlot::new(app, &job.id)));
     }
 }
 
@@ -1773,6 +1781,7 @@ async fn run_prepared(
                 cleanup: Vec::new(),
                 workspace: None,
             });
+            debug_assert!(entry.process.is_none(), "two workers have the same download");
             entry.process = Some(tree);
             // Claws may have begun to close while the process was being created.
             if closing.load(Ordering::SeqCst) {
@@ -2397,7 +2406,8 @@ fn skipped_notice(title: &str, published: &download_files::Published) -> String 
     text
 }
 
-async fn run_job(app: AppHandle, id: String) {
+async fn run_job(mut slot: WorkerSlot) {
+    let (app, id) = (slot.app.clone(), slot.id.clone());
     let state = app.state::<AppState>();
     // Waits while a tool is being replaced.
     let _engine = state.engine.read().await;
@@ -2460,7 +2470,7 @@ async fn run_job(app: AppHandle, id: String) {
 
     finish(&app, &id, outcome).await;
     // Free the job before pumping, so a resume that arrived meanwhile can start it.
-    state.live_jobs.lock().unwrap().remove(&id);
+    slot.release();
     pump(&app);
 }
 
@@ -2749,13 +2759,12 @@ pub(crate) mod tests {
 
     /// Runs a claimed download on this thread, whose hooks then apply, as the worker `pump` would
     /// give it. Whether it ended in time.
-    #[cfg(windows)]
     fn run_here(t: &crate::lifecycle_tests::TestApp, id: &str) -> bool {
         let (app, id) = (t.handle().clone(), id.to_string());
         t.state().live_jobs.lock().unwrap().insert(id.clone());
         t.state().workers.fetch_add(1, Ordering::SeqCst);
-        let _slot = WorkerSlot { app: app.clone(), id: id.clone() };
-        tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(app, id)).await }).is_ok()
+        let slot = WorkerSlot::new(&app, &id);
+        tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(20), run_job(slot)).await }).is_ok()
     }
 
     #[test]
@@ -3025,10 +3034,9 @@ pub(crate) mod tests {
             t.state().running.lock().unwrap().get_mut(&id).unwrap().intent = intent;
             let before = t.starts().len();
             // The fixture never ends by itself for this link, should it be run after all.
-            let (app, job) = (t.handle().clone(), id.clone());
-            let ended = tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(15), run_job(app, job)).await });
+            let ended = run_here(&t, &id);
             assert_eq!(t.starts().len(), before, "{name}: yt-dlp ran");
-            assert!(ended.is_ok(), "{name}: the job did not end");
+            assert!(ended, "{name}: the job did not end");
             assert_eq!(find_job(t.handle(), &id).unwrap().status, status);
             assert_eq!(workspace.exists(), intent == Intent::Pause, "{name}: a pause keeps the partial files, a cancel does not");
             assert!(!t.state().running.lock().unwrap().contains_key(&id));
