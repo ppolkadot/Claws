@@ -2134,9 +2134,13 @@ fn settings_take_effect_on_the_main_thread_with_no_lock_held_and_never_go_back()
         let writer = downloader::start_queue_writer(app.handle());
         app.manage(AppState::new(data, Settings::default(), Vec::new(), Vec::new(), writer, false));
         tauri::WebviewWindowBuilder::new(app.handle(), "main", Default::default()).build().unwrap();
-        ready.send(app.handle().clone()).unwrap();
-        // Runs until the last window is gone.
-        app.run(|_, _| {});
+        // Runs until the last window is gone. Before it does, what is meant for the main thread
+        // runs on the thread that asks for it.
+        app.run(move |app, event| {
+            if let tauri::RunEvent::Ready = event {
+                ready.send(app.clone()).unwrap();
+            }
+        });
     });
     let app = app.recv().unwrap();
     let applied = tauri::async_runtime::block_on(async {
