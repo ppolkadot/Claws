@@ -2926,6 +2926,8 @@ fn trying_again_behind_a_slow_disk_leaves_its_thread_free_and_later_presses_win(
         let Some(t) = TestApp::new("retry-slow") else { return };
         let (id, old) = owing_cancel(&t, "slow");
         let slow = SlowStore::hold(&t.dir);
+        // A removal has a record of its own to save, so the retry's is held back for it.
+        let held = (then == "remove").then(|| stall_record(&id).1);
         let started = Instant::now();
         downloader::resume(t.handle(), &id);
         let took = started.elapsed();
@@ -2949,6 +2951,7 @@ fn trying_again_behind_a_slow_disk_leaves_its_thread_free_and_later_presses_win(
             }
             "remove" => {
                 downloader::remove(t.handle(), &id).unwrap();
+                drop(held);
                 std::thread::sleep(Duration::from_millis(1000));
                 assert!(t.job(&id).is_none(), "a removed job came back");
                 wait_until("the work folder to go", || !old.exists());
@@ -3054,7 +3057,169 @@ fn worker_count(t: &TestApp) -> usize {
     t.state().workers.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Stops the next save of this download's cleanup record. The first channel says that it is
+/// there, and it goes on once the second is sent to or gone.
+fn stall_record(id: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (arrived, there) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup not saved yet", id, move || {
+        let _ = arrived.send(());
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    (there, go)
+}
+
 const ARRIVES: Duration = Duration::from_secs(20);
+
+/// Try Again, withdrawn while its record waited for the disk, and pressed again for a later
+/// attempt: the first one's record says nothing about the later attempt's files.
+#[test]
+fn a_withdrawn_retry_does_not_begin_in_the_place_of_a_later_one() {
+    let Some(t) = TestApp::new("retry-token") else { return };
+    let (id, first) = owing_cancel(&t, "token");
+    let (there, go_first) = stall_record(&id);
+    downloader::resume(t.handle(), &id);
+    there.recv_timeout(ARRIVES).unwrap();
+    downloader::pause(t.handle(), &id);
+    downloader::resume(t.handle(), &id);
+    let second = t.wait_job(&id, |job| running(job) && job.attempt == 1, "the second attempt").workspace.unwrap().path;
+    // Its deletion is not recorded: the queue alone remembers it.
+    t.block("cleanup.json");
+    downloader::cancel(t.handle(), &id);
+    t.wait_job(&id, |job| job.status == JobStatus::Cancelled, "the second cancel");
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    std::fs::remove_dir(t.dir.join("cleanup.json")).unwrap();
+    let (there, go_third) = stall_record(&id);
+    downloader::resume(t.handle(), &id);
+    there.recv_timeout(ARRIVES).unwrap();
+
+    go_first.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let job = t.job(&id).unwrap();
+    assert_eq!((job.status, job.attempt, job.cancel_requested), (JobStatus::Cancelled, 1, true), "the third attempt began, and nothing remembers the second one's files");
+    go_third.send(()).unwrap();
+    t.wait_job(&id, |job| running(job) && job.attempt == 2, "the third attempt");
+    let recorded = std::fs::read_to_string(t.dir.join("cleanup.json")).unwrap();
+    assert!(recorded.contains(second.file_name().unwrap().to_str().unwrap()), "{recorded}");
+    let t = t.restart();
+    wait_until("both old folders to go", || !first.exists() && !second.exists());
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+}
+
+/// The window sends its commands one after another, so this order needs a second thread.
+#[test]
+fn a_cancel_of_an_earlier_attempt_leaves_a_newer_one_alone() {
+    for newer in ["running", "waiting for its record"] {
+        let Some(t) = TestApp::new("cancel-crossing") else { return };
+        let id = t.enqueue("https://fixture.invalid/hang/crossing");
+        t.wait_job(&id, running, "the download to run");
+        let (arrived, there) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        crate::test_points::at("cancel: marker read", &id, move || {
+            arrived.send(()).unwrap();
+            let _ = going.recv_timeout(Duration::from_secs(20));
+            Ok(())
+        });
+        let (app, job) = (t.handle().clone(), id.clone());
+        let stale = std::thread::spawn(move || downloader::cancel(&app, &job));
+        there.recv_timeout(ARRIVES).unwrap();
+        let waiting = newer != "running";
+        if waiting {
+            t.block("cleanup.json");
+        }
+        downloader::cancel(t.handle(), &id);
+        t.wait_job(&id, |job| job.status == JobStatus::Cancelled && job.cancel_requested == waiting, "the first cancel");
+        wait_until("the worker to end", || worker_count(&t) == 0);
+        let mut record = None;
+        if waiting {
+            std::fs::remove_dir(t.dir.join("cleanup.json")).unwrap();
+            let (there, go) = stall_record(&id);
+            downloader::resume(t.handle(), &id);
+            there.recv_timeout(ARRIVES).unwrap();
+            record = Some(go);
+        } else {
+            downloader::resume(t.handle(), &id);
+            t.wait_job(&id, |job| running(job) && job.attempt == 1, "the second attempt");
+        }
+        go.send(()).unwrap();
+        stale.join().unwrap();
+        drop(record);
+        t.wait_job(&id, |job| running(job) && job.attempt == 1, &format!("the newer attempt, {newer}"));
+        std::thread::sleep(Duration::from_millis(500));
+        let job = t.job(&id).unwrap();
+        assert!(running(&job) && !job.cancel_requested, "{newer}: {:?}", job.status);
+        assert_eq!(t.starts().len(), 2, "{newer}");
+    }
+}
+
+/// Cancelled and tried again while its worker was still getting ready. That worker belongs to the
+/// cancelled attempt, whose folder is being deleted.
+#[test]
+fn a_worker_of_a_cancelled_attempt_never_runs_its_tool() {
+    for (point, had_folder) in [("preparing", false), ("preparing", true), ("prepared", false), ("prepared", true)] {
+        let Some(t) = TestApp::new("retired-worker") else { return };
+        let way = format!("{point}, {}", if had_folder { "resumed" } else { "new" });
+        t.state().settings.lock().unwrap().max_concurrent = 1;
+        let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+        t.wait_job(&blocker, running, "the first download to run");
+        let id = t.enqueue("https://fixture.invalid/hang/retired");
+        if had_folder {
+            downloader::pause(t.handle(), &id);
+            let (workspace, _) = crate::download_files::open_workspace(&t.out, &id, 0).unwrap();
+            t.state().jobs.lock().unwrap().iter_mut().find(|job| job.id == id).unwrap().workspace = Some(workspace);
+            downloader::resume(t.handle(), &id);
+        }
+        let old = t.out.join(crate::download_files::WORK_DIR).join(crate::download_files::folder_name(&id, 0));
+        let recorded = had_folder || point == "prepared";
+        let (app, job, folder) = (t.handle().clone(), id.clone(), old.clone());
+        let (settled, done) = std::sync::mpsc::channel();
+        crate::test_points::at(point, &id, move || {
+            // Not on this thread: the runtime keeps what a worker of its own starts for that worker.
+            let presses = std::thread::spawn(move || {
+                downloader::cancel(&app, &job);
+                wait_until("the old folder to go", || !folder.exists());
+                downloader::resume(&app, &job);
+                wait_until("the retry", || app.state::<AppState>().jobs.lock().unwrap().iter().any(|j| j.id == job && j.status == JobStatus::Queued));
+            });
+            presses.join().unwrap();
+            settled.send(()).unwrap();
+            Ok(())
+        });
+        downloader::pause(t.handle(), &blocker);
+        done.recv_timeout(ARRIVES).unwrap_or_else(|_| panic!("{way}: {:?}", t.job(&id)));
+        let job = t.wait_job(&id, |job| running(job) && job.downloaded_bytes.is_some(), &way);
+        assert_eq!((job.attempt, t.starts().len()), (u32::from(recorded), 2), "{way}: the cancelled attempt ran");
+        assert_eq!(job.workspace.unwrap().attempt, job.attempt, "{way}");
+        assert_eq!(part_file(&t.job(&id).unwrap().workspace.unwrap().path), b"partial", "{way}");
+        if recorded {
+            wait_until(&format!("the old folder to be gone for good ({way})"), || !old.exists());
+        }
+    }
+}
+
+/// Paused and resumed within that time, the download is waiting again, and that worker is not the
+/// one to run it.
+#[test]
+fn a_download_paused_and_resumed_before_its_tool_runs_starts_once() {
+    let Some(t) = TestApp::new("requeued-worker") else { return };
+    let (app, seen) = (t.handle().clone(), Arc::new(Mutex::new(false)));
+    t.state().settings.lock().unwrap().max_concurrent = 1;
+    let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+    t.wait_job(&blocker, running, "the first download to run");
+    let id = t.enqueue("https://fixture.invalid/hang/requeued");
+    let (job, there) = (id.clone(), seen.clone());
+    crate::test_points::at("prepared", &id, move || {
+        downloader::pause(&app, &job);
+        downloader::resume(&app, &job);
+        *there.lock().unwrap() = true;
+        Ok(())
+    });
+    downloader::pause(t.handle(), &blocker);
+    let job = t.wait_job(&id, |job| running(job) && job.downloaded_bytes.is_some(), "the download to run");
+    assert!(*seen.lock().unwrap());
+    assert_eq!((job.attempt, t.starts().len()), (0, 2));
+}
 
 /// The worker of a cancelled download settles it only after quitting stopped waiting for it, while
 /// the queue is still being saved.
@@ -3177,4 +3342,55 @@ fn a_partial_file_in_use_is_deleted_by_a_later_start() {
     let t = t.restart_after(|_| drop(lock));
     wait_until("the partial file to go", || !part.exists());
     wait_until("its record to go", || t.state().pending_cleanup.lock().unwrap().is_empty());
+}
+
+/// Its worker gives the download a work folder while its removal is being recorded.
+#[test]
+fn removing_a_download_that_is_just_getting_its_folder_leaves_no_folder() {
+    for resumed in [false, true] {
+        let Some(t) = TestApp::new("remove-preparing") else { return };
+        t.state().settings.lock().unwrap().max_concurrent = 1;
+        let blocker = t.enqueue("https://fixture.invalid/hang/blocker");
+        t.wait_job(&blocker, running, "the first download to run");
+        let id = t.enqueue("https://fixture.invalid/hang/removed");
+        let folder = t.out.join(crate::download_files::WORK_DIR).join(crate::download_files::folder_name(&id, 0));
+        let (app, job) = (t.handle().clone(), id.clone());
+        let (settled, done) = std::sync::mpsc::channel();
+        crate::test_points::at(if resumed { "prepared" } else { "preparing" }, &id, move || {
+            downloader::remove(&app, &job).unwrap();
+            settled.send(()).unwrap();
+            Ok(())
+        });
+        downloader::pause(t.handle(), &blocker);
+        done.recv_timeout(ARRIVES).unwrap();
+        wait_until("the worker to end", || worker_count(&t) == 0);
+        assert!(t.job(&id).is_none());
+        assert_eq!(t.starts().len(), 1, "a removed download ran");
+        wait_until("its folder to go", || !folder.exists());
+    }
+}
+
+/// The window sends its commands one after another, so this order needs a second thread.
+#[test]
+fn removing_a_download_that_is_tried_again_meanwhile_leaves_no_folder() {
+    let Some(t) = TestApp::new("remove-crossing") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/removed");
+    t.wait_job(&id, running, "the download to run");
+    downloader::cancel(t.handle(), &id);
+    t.wait_job(&id, |job| job.status == JobStatus::Cancelled && !job.cancel_requested, "the cancel");
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    let (app, job, seen) = (t.handle().clone(), id.clone(), Arc::new(Mutex::new(None)));
+    let newer = seen.clone();
+    crate::test_points::at("removal recorded", &id, move || {
+        downloader::resume(&app, &job);
+        let current = || app.state::<AppState>().jobs.lock().unwrap().iter().find(|j| j.id == job).cloned();
+        wait_until("the second attempt", || current().is_some_and(|j| running(&j) && j.attempt == 1 && j.downloaded_bytes.is_some()));
+        *newer.lock().unwrap() = current().unwrap().workspace;
+        Ok(())
+    });
+    downloader::remove(t.handle(), &id).unwrap();
+    let folder = seen.lock().unwrap().take().expect("the second attempt ran").path;
+    wait_until("the worker to end", || worker_count(&t) == 0);
+    assert!(t.job(&id).is_none());
+    wait_until("the second attempt's folder to go", || !folder.exists());
 }

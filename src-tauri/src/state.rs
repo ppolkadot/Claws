@@ -63,10 +63,11 @@ pub struct AppState {
     pub start_hidden: AtomicBool,
     /// Cancelled jobs' files that could not be deleted yet (still in use). Leaf lock.
     pub pending_cleanup: Mutex<Vec<PendingCleanup>>,
-    /// Cancelled downloads to try again once the record of their old files is saved. Pausing,
-    /// cancelling, removing or quitting takes one out, and then it is not started. It is taken out
-    /// to be started, or because it is not to be, only while `running` is held. Leaf lock.
-    pub retrying: Mutex<HashSet<String>>,
+    /// Cancelled downloads to try again once the record of their old files is saved, each with the
+    /// one press that is to do it. Pausing, cancelling, removing or quitting takes a download out,
+    /// and then that press starts nothing, even if a later one has put it back. Only taken out
+    /// while `running` is held. Leaf lock.
+    pub retrying: Mutex<HashMap<String, uuid::Uuid>>,
     /// Work folders that a tool Claws could not end may still be using. Nothing uses or deletes
     /// one again before the next start: ending Claws ends the tool's job, and until then nobody
     /// can say that it is gone. Leaf lock, set while `running` still holds the download.
