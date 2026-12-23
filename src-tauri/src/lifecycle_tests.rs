@@ -1044,7 +1044,7 @@ fn a_retry_while_old_files_are_locked_keeps_both_safe() {
     assert!(t.state().pending_cleanup.lock().unwrap().iter().any(|p| p.workspace.as_ref().is_some_and(|w| w.path == first)));
 
     drop(lock);
-    downloader::retry_pending_cleanup(t.handle());
+    downloader::retry_pending_cleanup(t.handle(), recorded(&t));
     assert!(!first.exists());
     assert_eq!(part_file(&second), b"partial");
     assert!(t.state().pending_cleanup.lock().unwrap().is_empty());
@@ -1665,7 +1665,7 @@ fn a_withheld_sidecar_survives_restart_clear_finished_and_a_library_reload_and_s
     assert_eq!(library_entry(&t, &id).kept_files, Some(kept.clone()), "after restart");
     assert_eq!(saved_library(&t)[0].kept_files, Some(kept), "after reload");
     assert!(kept_text(&library_entry(&t, &id)).contains("fixture en"));
-    downloader::retry_pending_cleanup(t.handle());
+    downloader::retry_pending_cleanup(t.handle(), recorded(&t));
     assert!(workspace.join("pine.en.srt").is_file(), "a cleanup retry must not take the retained file");
     assert_eq!(std::fs::read(t.out.join("pine.en.srt")).unwrap(), b"the user's own");
     assert_eq!(std::fs::read(t.out.join("pine.mp4")).unwrap(), b"merged");
@@ -2649,7 +2649,7 @@ fn the_cleanup_at_start_leaves_a_download_alone_whose_worker_still_runs() {
     let workspace = t.wait_job(&id, |job| job.downloaded_bytes.is_some(), "the download to run").workspace.unwrap();
     // Removed while Claws is still busy with what it found at its start.
     t.state().pending_cleanup.lock().unwrap().push(downloader::PendingCleanup { job_id: id.clone(), workspace: Some(workspace.clone()), legacy: Vec::new() });
-    downloader::retry_pending_cleanup(t.handle());
+    downloader::retry_pending_cleanup(t.handle(), recorded(&t));
     assert_eq!(part_file(&workspace.path), b"partial");
     downloader::remove(t.handle(), &id).unwrap();
     wait_until("the work folder to go", || !workspace.path.exists());
@@ -2813,4 +2813,63 @@ fn a_cancel_only_deletes_files_whose_marker_proves_that_none_was_moved() {
         assert!(job.status == JobStatus::Failed && !job.cancel_requested, "{name}: {:?}", job.status);
         finish_kept(&t, &id, name);
     }
+}
+
+fn recorded(t: &TestApp) -> Vec<downloader::PendingCleanup> {
+    t.state().pending_cleanup.lock().unwrap().clone()
+}
+
+/// Removing a download records its files in memory before cleanup.json is saved. The cleanup of
+/// an earlier session's leftovers, still running, must not take that for a record.
+#[test]
+fn the_cleanup_at_start_does_not_carry_out_a_removal_that_could_not_be_recorded() {
+    let Some(t) = TestApp::new("startup-removal") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/retained");
+    t.wait_job(&id, running, "the download to run");
+    downloader::pause(t.handle(), &id);
+    let retained = t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause").workspace.unwrap();
+    wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+    let leftover = uuid::Uuid::new_v4().to_string();
+    let (old, _) = crate::download_files::open_workspace(&t.out, &leftover, 0).unwrap();
+    let recorded = [downloader::PendingCleanup { job_id: leftover, workspace: Some(old.clone()), legacy: Vec::new() }];
+    let t = t.restart_after(|dir| std::fs::write(dir.join("cleanup.json"), serde_json::to_vec(&recorded).unwrap()).unwrap());
+    // `TestApp` has waited for all of that start. Once more, and this time nobody waits for it.
+    wait_until("the recorded leftover to go", || !old.path.exists());
+    crate::download_files::open_workspace(&t.out, &recorded[0].job_id, 0).unwrap();
+    t.state().pending_cleanup.lock().unwrap().extend(recorded);
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    crate::test_points::at("cleanup at start", &t.dir.to_string_lossy(), move || {
+        let _ = going.recv_timeout(Duration::from_secs(20));
+        Ok(())
+    });
+    let start = downloader::restore_queue(t.handle(), t.saved_queue());
+    t.block("cleanup.json");
+    crate::test_points::at("cleanup not saved yet", &id, move || {
+        go.send(()).unwrap();
+        start.join().unwrap();
+        Ok(())
+    });
+    let error = downloader::remove(t.handle(), &id).unwrap_err().to_string();
+    assert!(error.contains("was not removed"), "{error}");
+    assert!(!old.path.exists(), "what was recorded before the start is still deleted");
+    assert_eq!(part_file(&retained.path), b"partial", "deleted although the removal failed");
+    assert_eq!(t.job(&id).unwrap().status, JobStatus::Paused);
+    t.unblock("cleanup.json");
+    downloader::resume(t.handle(), &id);
+    t.wait_job(&id, |j| running(j) && j.downloaded_bytes == Some(14), "the download to go on where it was");
+}
+
+#[test]
+fn a_record_that_cannot_be_saved_again_is_not_forgotten() {
+    let Some(t) = TestApp::new("record-kept") else { return };
+    let id = t.enqueue("https://fixture.invalid/hang/recorded");
+    t.wait_job(&id, running, "the download to run");
+    downloader::pause(t.handle(), &id);
+    let workspace = t.wait_job(&id, |job| job.status == JobStatus::Paused, "the pause").workspace.unwrap();
+    wait_until("the worker to end", || t.state().workers.load(std::sync::atomic::Ordering::SeqCst) == 0);
+    let earlier = downloader::PendingCleanup { job_id: id.clone(), workspace: Some(workspace), legacy: Vec::new() };
+    t.state().pending_cleanup.lock().unwrap().push(earlier.clone());
+    t.block("cleanup.json");
+    assert!(downloader::remove(t.handle(), &id).is_err());
+    assert_eq!(*t.state().pending_cleanup.lock().unwrap(), [earlier], "the next save would drop the only record of these files");
 }

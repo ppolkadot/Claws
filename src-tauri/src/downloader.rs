@@ -522,9 +522,16 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
     let highest = saved.iter().map(|j| j.revision).max().unwrap_or(0);
     // A download that is still in the queue keeps its files: Claws ended after recording them for
     // a removal, and before the queue without it was saved.
-    state.pending_cleanup.lock().unwrap().retain(|item| {
-        !saved.iter().any(|job| job.status != JobStatus::Cancelled && PendingCleanup::of(job).same_files(item))
-    });
+    // What is left was recorded by an earlier session. Only that is deleted by this start, so the
+    // list is taken now, before the queue can be changed: what a removal adds to it later is not
+    // yet decided until its record is saved, and is cleaned up by whoever removed it.
+    let recorded = {
+        let mut pending = state.pending_cleanup.lock().unwrap();
+        pending.retain(|item| {
+            !saved.iter().any(|job| job.status != JobStatus::Cancelled && PendingCleanup::of(job).same_files(item))
+        });
+        pending.clone()
+    };
     {
         let mut jobs = state.jobs.lock().unwrap();
         state.job_revision.store(highest, Ordering::SeqCst);
@@ -605,7 +612,9 @@ pub fn restore_queue(app: &AppHandle, saved: Vec<Job>) -> std::thread::JoinHandl
         for item in cleanup {
             cleanup_when_recorded(&app, item);
         }
-        retry_pending_cleanup(&app);
+        #[cfg(test)]
+        let _ = crate::test_points::reached("cleanup at start", &app.state::<AppState>().data_dir.to_string_lossy());
+        retry_pending_cleanup(&app, recorded);
     })
 }
 
@@ -1070,12 +1079,24 @@ impl PendingCleanup {
 /// queue no longer has to remember it.
 fn register_cleanup(app: &AppHandle, item: &PendingCleanup) -> Result<()> {
     let state = app.state::<AppState>();
-    {
-        let mut pending = state.pending_cleanup.lock().unwrap();
+    #[cfg(test)]
+    let _ = crate::test_points::reached("cleanup not saved yet", &item.job_id);
+    let add = |pending: &mut Vec<PendingCleanup>| {
         pending.retain(|p| !p.same_files(item));
         pending.push(item.clone());
-    }
-    save_pending_cleanup(app)?;
+    };
+    // On disk first, then in memory: when it fails, the list is what it was, with an earlier
+    // record of the same files if there is one.
+    store::save_transaction(
+        &state.cleanup_path(),
+        || {
+            let mut pending = state.pending_cleanup.lock().unwrap().clone();
+            add(&mut pending);
+            Ok(pending)
+        },
+        |_| add(&mut state.pending_cleanup.lock().unwrap()),
+    )
+    .map_err(cleanup_save_error)?;
     let settled = |job: &Job| owes_cleanup(job) && PendingCleanup::of(job).workspace == item.workspace;
     if find_job(app, &item.job_id).is_some_and(|job| settled(&job)) {
         update_job(app, &item.job_id, |job| {
@@ -1094,7 +1115,17 @@ fn cleanup_when_recorded(app: &AppHandle, item: PendingCleanup) {
     if item.is_empty() {
         return;
     }
-    match flush_queue(app).and_then(|()| register_cleanup(app, &item)) {
+    let recorded = flush_queue(app).and_then(|()| {
+        register_cleanup(app, &item).inspect_err(|_| {
+            // The queue on the disk has settled it, so the next save of the list may include it.
+            let state = app.state::<AppState>();
+            let mut pending = state.pending_cleanup.lock().unwrap();
+            if !pending.iter().any(|p| p.same_files(&item)) {
+                pending.push(item.clone());
+            }
+        })
+    });
+    match recorded {
         Ok(()) => {
             cleanup_now(app, item);
         }
@@ -1167,14 +1198,17 @@ fn cleanup_now(app: &AppHandle, item: PendingCleanup) -> bool {
 
 fn save_pending_cleanup(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    store::save_snapshot(&state.cleanup_path(), || state.pending_cleanup.lock().unwrap().clone())
-        .map_err(|e| AppError::msg(format!("Claws could not save its cleanup list ({e}).")))
+    store::save_snapshot(&state.cleanup_path(), || state.pending_cleanup.lock().unwrap().clone()).map_err(cleanup_save_error)
 }
 
-/// Retries cleanups that could not finish earlier because a file was still in use.
-pub fn retry_pending_cleanup(app: &AppHandle) {
+fn cleanup_save_error(detail: impl std::fmt::Display) -> AppError {
+    AppError::msg(format!("Claws could not save its cleanup list ({detail})."))
+}
+
+/// Retries the recorded cleanups of an earlier session, which could not finish because a file was
+/// still in use or because Claws ended.
+pub fn retry_pending_cleanup(app: &AppHandle, mut items: Vec<PendingCleanup>) {
     let state = app.state::<AppState>();
-    let mut items = state.pending_cleanup.lock().unwrap().clone();
     // One removed just now is recorded already, and its worker is still ending its tool: that
     // worker cleans up after it.
     let live = state.live_jobs.lock().unwrap().clone();
@@ -1192,13 +1226,8 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     let clean = job.status != JobStatus::Completed && !leftovers.is_empty();
     if clean {
         // Recorded before the job disappears: the queue entry is what finds its files.
-        register_cleanup(app, &leftovers).map_err(|e| {
-            // It stays in the queue, so its files stay too. Those of a cancelled one go anyway.
-            if job.status != JobStatus::Cancelled {
-                state.pending_cleanup.lock().unwrap().retain(|p| !p.same_files(&leftovers));
-            }
-            AppError::msg(format!("{e} The download was not removed."))
-        })?;
+        // If that fails it stays there, and so do its files.
+        register_cleanup(app, &leftovers).map_err(|e| AppError::msg(format!("{e} The download was not removed.")))?;
     }
     let handed_off = {
         let mut running = state.running.lock().unwrap();
