@@ -1,6 +1,6 @@
 # Developer handoff
 
-Start with [current status](CURRENT_DEVELOPMENT_STATUS.md) and the [1.0.10 release notes](releases/1.0.10.md). The handoff describes how to work on Claws; release chronology is recorded in `releases/` and git history.
+Start with [current status](CURRENT_DEVELOPMENT_STATUS.md) and the [1.0.11 release notes](releases/1.0.11.md). The handoff describes how to work on Claws; release chronology is recorded in `releases/` and git history.
 
 ## Architecture and scope
 
@@ -83,7 +83,7 @@ Repository-wide `cargo fmt --check` has pre-existing drift. Keep unrelated forma
 
 For an authorized installer build, synchronize `package.json`, `package-lock.json` (root and package entries), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`, then run `npm run tauri build -- --bundles nsis`. Output is under `src-tauri/target/release/bundle/nsis/`. Record the source commit or snapshot, installer hash, extracted version and embedded asset checks in `releases/`. GitHub Releases normally carry the installer and checksum. When asked for a build on `main`, add the named installer and checksum to `installers/` explicitly. Keep every tracked installer immutable.
 
-`.github/workflows/ci.yml` runs the frontend tests, the build, the backend tests and Clippy on `windows-latest` for every push and pull request. Tests that need a real yt-dlp or FFmpeg skip there, so run them locally before a release.
+`.github/workflows/ci.yml` runs the frontend tests, the build, the backend tests and Clippy on `windows-latest` for every push and pull request. Tests that need a real yt-dlp or FFmpeg skip there, so run them locally before a release. A push to `release/<version>` also builds the installer and runs `scripts/release/test-installer.ps1` once for each published version listed in that step: clean install, upgrade, rollback and upgrade again, with synthetic data. The script refuses to run anywhere but on a GitHub-hosted runner. Add the latest published installer and its SHA-256 there before the next release.
 
 ## Development tools
 

@@ -101,7 +101,13 @@ jobs:
           $dir = 'src-tauri/target/release/bundle/nsis'
           $asset = Join-Path $dir "Claws_${appVersion}_x64-setup.exe"
           $before = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash
-          & scripts/release/test-installer.ps1 -Installer $asset -Version $appVersion
+          # Published installers to upgrade from and roll back to, each with a new profile.
+          foreach ($published in @(
+            @{ Baseline = '1.0.10'; BaselineSha256 = '61959e1b2945beff37b0623642eb3bec43af5b8e3bde1c24c398212f1bb2f57d' }
+            @{ Baseline = '1.0.9f'; BaselineSha256 = '091860cf9a2321af799e4d32e89e89213d3016b0c6b6b69ee939aab3b5f841fb' }
+          )) {
+            & scripts/release/test-installer.ps1 -Installer $asset -Version $appVersion @published
+          }
           $stage = Join-Path $env:RUNNER_TEMP 'claws-verified-release'
           New-Item -ItemType Directory -Path $stage | Out-Null
           $leaf = Split-Path -Leaf $asset

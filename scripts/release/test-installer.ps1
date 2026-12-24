@@ -1,6 +1,9 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
-    [Parameter(Mandatory)][string]$Version
+    [Parameter(Mandatory)][string]$Version,
+    # A published release to upgrade from and roll back to, for example 1.0.10 or 1.0.9f.
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+[a-z]?$')][string]$Baseline,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BaselineSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,9 +16,12 @@ $dir = Join-Path $env:RUNNER_TEMP "claws-smoke-$([guid]::NewGuid())"
 $installDir = Join-Path $dir 'installed'
 $app = Join-Path $installDir 'claws.exe'
 $data = Join-Path $env:APPDATA 'dev.claws.downloader'
+$webData = Join-Path $env:LOCALAPPDATA 'dev.claws.downloader'
 $settings = Join-Path $data 'settings.json'
-$old = Join-Path $dir 'Claws_1.0.9f_x64-setup.exe'
-if ((Test-Path -LiteralPath $data) -or (Get-Process claws -ErrorAction SilentlyContinue)) {
+$old = Join-Path $dir "Claws_${Baseline}_x64-setup.exe"
+# The build letter is not part of the version that Windows shows.
+$baselineVersion = $Baseline -replace '[a-z]$', ''
+if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $webData) -or (Get-Process claws -ErrorAction SilentlyContinue)) {
     throw 'A Claws profile or process already exists on this runner.'
 }
 New-Item -ItemType Directory -Path $dir | Out-Null
@@ -31,17 +37,28 @@ function Run-Installer([string]$Path, [string]$Arguments) {
     } finally { $p.Dispose() }
 }
 
-function Assert-Version([string]$Expected, [string]$ExpectedHash) {
+# What the installer carries, read without running it.
+function Get-PackagedHash([string]$Path) {
+    $out = Join-Path $dir "packaged-$([guid]::NewGuid())"
+    & 7z e -y "-o$out" $Path claws.exe | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not read claws.exe from $Path." }
+    (Get-FileHash -LiteralPath (Join-Path $out 'claws.exe') -Algorithm SHA256).Hash
+}
+
+function Assert-Installed([string]$Expected, [string]$ExpectedHash) {
     $f = (Get-Item -LiteralPath $app).VersionInfo
     $found = "$($f.FileMajorPart).$($f.FileMinorPart).$($f.FileBuildPart)"
     if ($found -ne $Expected) { throw "Expected Claws $Expected; installed $found." }
-    if ($ExpectedHash -and (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $ExpectedHash) {
-        throw "Installed executable does not match the clean $Expected baseline."
+    $hash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+    if (-not $ExpectedHash -or $hash -ne $ExpectedHash) {
+        throw "The installed executable is not the one in the Claws $Expected installer: $hash."
     }
+    Write-Host "Installed: Claws $Expected, claws.exe SHA-256 $($hash.ToLowerInvariant())"
 }
 
 # The app also owns a single-instance helper window; match the real title and process.
-Add-Type -TypeDefinition @'
+if (-not ('ClawsSmokeWindow' -as [type])) {
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -74,6 +91,7 @@ public static class ClawsSmokeWindow {
     }
 }
 '@
+}
 
 function Launch-And-Close([switch]$OnFreshProfile) {
     # Use the actual visible app window, not the first window returned by Process.
@@ -121,22 +139,39 @@ function Remove-InstalledApp {
     if (Test-Path -LiteralPath $app) { throw 'Claws binary remained after uninstall.' }
 }
 
+# This run made both folders, as it does not start when one exists. The next baseline gets a new
+# profile. WebView2 can keep files open for a moment after Claws has ended.
+function Remove-SmokeProfile {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    foreach ($path in $data, $webData) {
+        while (Test-Path -LiteralPath $path) {
+            try {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+            } catch {
+                if ([DateTime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    }
+}
+
 $d = "/S /D=$installDir"
+$candidateExeHash = Get-PackagedHash $Installer
 Run-Installer $Installer $d
-Assert-Version $Version
-$candidateExeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+Assert-Installed $Version $candidateExeHash
 Launch-And-Close -OnFreshProfile
 Remove-InstalledApp
 Write-Host "Clean install, startup and uninstall: $Version"
 
 $ProgressPreference = 'SilentlyContinue'
-Invoke-WebRequest -Uri 'https://github.com/ppolkadot/Claws/releases/download/v1.0.9f/Claws_1.0.9f_x64-setup.exe' -OutFile $old
-if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne '091860cf9a2321af799e4d32e89e89213d3016b0c6b6b69ee939aab3b5f841fb') {
+Invoke-WebRequest -Uri "https://github.com/ppolkadot/Claws/releases/download/v$Baseline/Claws_${Baseline}_x64-setup.exe" -OutFile $old
+if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne $BaselineSha256) {
     throw 'Published rollback installer did not match its pinned SHA-256.'
 }
+$baselineExeHash = Get-PackagedHash $old
+if ($baselineExeHash -eq $candidateExeHash) { throw 'Both installers carry the same executable.' }
 Run-Installer $old $d
-Assert-Version '1.0.9'
-$legacyExeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+Assert-Installed $baselineVersion $baselineExeHash
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 [IO.File]::WriteAllText($settings, (@{
     schemaVersion = 2
@@ -181,20 +216,22 @@ Launch-And-Close
 Assert-PreservedState
 
 Run-Installer $Installer $d
-Assert-Version $Version $candidateExeHash
+Assert-Installed $Version $candidateExeHash
 Launch-And-Close
 Assert-PreservedState
-Write-Host "Upgrade: 1.0.9 -> $Version (startup, clean exit and saved state verified)"
+Write-Host "Upgrade: $Baseline -> $Version (startup, clean exit and saved state verified)"
 
 Run-Installer $old $d
-Assert-Version '1.0.9' $legacyExeHash
+Assert-Installed $baselineVersion $baselineExeHash
 Launch-And-Close
 Assert-PreservedState
-Write-Host "Rollback: $Version -> 1.0.9 (startup, clean exit and saved state verified)"
+Write-Host "Rollback: $Version -> $Baseline (startup, clean exit and saved state verified)"
 
 Run-Installer $Installer $d
-Assert-Version $Version $candidateExeHash
+Assert-Installed $Version $candidateExeHash
 Launch-And-Close
 Assert-PreservedState
 Remove-InstalledApp
-Write-Host "Re-upgrade: 1.0.9 -> $Version (startup, clean exit and saved state verified)"
+Assert-PreservedState
+Remove-SmokeProfile
+Write-Host "Re-upgrade: $Baseline -> $Version (startup, clean exit and saved state verified, also after uninstall)"
