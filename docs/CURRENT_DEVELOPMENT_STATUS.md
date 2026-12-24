@@ -2,9 +2,9 @@
 
 ## Version and delivery
 
-Source version: **1.0.10**. See the [release notes](releases/1.0.10.md) for the queue, disk-space and tool setup changes. The [GitHub Releases page](https://github.com/ppolkadot/Claws/releases/latest) is authoritative for the latest published Windows installer.
+Source version: **1.0.11**. See the [release notes](releases/1.0.11.md) for the changes to cancelling, retrying, quitting and background tools. The [GitHub Releases page](https://github.com/ppolkadot/Claws/releases/latest) is authoritative for the latest published Windows installer.
 
-The release branch runs a locked Windows build and tests, then installs, upgrades and rolls back in a disposable Windows runner. Its uploaded installer is the release artifact. Live Steam and media sources, physical accessibility, and wallpaper capture on different GPUs are separate from that check.
+The release branch runs a locked Windows build and tests, then installs, upgrades and rolls back in a disposable Windows runner, from both 1.0.10 and 1.0.9f. Its uploaded installer is the release artifact. Live Steam and media sources, physical accessibility, and wallpaper capture on different GPUs are separate from that check.
 
 ## Historical release notes
 

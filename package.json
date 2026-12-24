@@ -1,8 +1,8 @@
 {
   "name": "claws",
   "private": true,
-  "version": "1.0.10",
-  "buildName": "1.0.10",
+  "version": "1.0.11",
+  "buildName": "1.0.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
